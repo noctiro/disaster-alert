@@ -1,13 +1,13 @@
 # 灾害预警 Bark 订阅系统
 
-基于 Rust 长驻后端的多渠道灾害实时推送服务。后端同时监听 Wolfx 地震预警和 FAN Studio `/all` WebSocket，将不同来源统一分类、跨渠道去重，再按订阅者地点和灾种规则通过 Bark 推送。
+基于 Rust 长驻后端的多渠道灾害实时推送服务。后端同时监听 Wolfx 地震预警和 Jian Project `/all` WebSocket（含主备切换、访问令牌自动刷新及台风 HTTP 轮询），将不同来源统一分类、跨渠道去重，再按订阅者地点和灾种规则通过 Bark 推送。
 
 示例：<http://alert.noctiro.moe>
 
 ## 数据流
 
-1. Wolfx 和 FAN Studio 分别通过一个 WebSocket 连接向后端推送数据
-2. FAN Studio `/all` 消息按 `source` 自动分类为地震预警、地震信息、气象预警、海啸或台风
+1. Wolfx 和 Jian Project 分别通过 WebSocket 长连接向后端推送数据（Jian Project 同时按周期轮询 `/get/typhoon.json` 活跃台风接口，并支持主备自动切换）
+2. Jian Project `/all` 消息按来源自动分类为地震预警、地震信息、气象预警、海啸；活跃台风按中心距离匹配推送
 3. 两个渠道的地震报告进入共享聚合器，避免同一事件重复通知
 4. 订阅快照在内存中完成地点、灾种、来源和阈值匹配，再通过 Bark 连接池并发推送
 
@@ -16,7 +16,7 @@
 ```mermaid
 flowchart LR
     Wolfx[Wolfx Provider] -->|DisasterEvent| Dispatcher[DisasterDispatcher]
-    FanStudio[FAN Studio /all Provider] -->|DisasterEvent| Dispatcher
+    Jian[Jian Project Provider<br/>主备切换 + 令牌自动刷新 + 台风轮询] -->|DisasterEvent| Dispatcher
 
     Dispatcher <--> Aggregator[EventAggregator]
     Dispatcher -->|候选订阅查询| Store[SubscriptionStore<br/>内存快照与空间索引]
@@ -25,8 +25,8 @@ flowchart LR
     Notifier --> Bark[Bark Server]
 ```
 
-- `providers/` 是供应商边界。每个适配器只负责 WebSocket 生命周期、供应商协议解析和 `DisasterEvent` 标准化，不访问数据库或 Bark
-- `models/` 只包含共享灾害事件和当前订阅格式，不包含 Wolfx 或 FAN Studio 协议结构
+- `providers/` 是供应商边界。每个适配器只负责 WebSocket/HTTP 生命周期、鉴权刷新、供应商协议解析和 `DisasterEvent` 标准化，不访问数据库或 Bark
+- `models/` 只包含共享灾害事件和当前订阅格式，不包含 Wolfx、Jian Project 或历史 FAN Studio 协议结构
 - `source_registry.rs` 是来源 ID、渠道、灾种和前端来源选项的唯一注册表
 - `lifecycle.rs` 统一管理进程信号、HTTP/provider/dispatcher 的关停顺序、任务回收和 sled 刷新
 - `DisasterDispatcher` 统一执行有界队列、跨渠道聚合、候选订阅索引查询、精确匹配、并发通知和有限重试
@@ -92,7 +92,18 @@ vim .env
 | `BARK_CALL` | `true` | 是否触发 Bark 通话级别推送；默认重复播放通知铃声 |
 | `BARK_ICON_URL` | (空) | Bark 通知图标的公网 HTTPS 地址，例如 `https://your-domain.example/img/icon.png` |
 | `WOLFX_WEBSOCKET_URL` | `wss://ws-api.wolfx.jp/all_eew` | Wolfx 聚合地震预警 WebSocket 地址 |
-| `FANSTUDIO_WEBSOCKET_URL` | `wss://ws.fanstudio.tech/all` | FAN Studio 单一聚合 WebSocket 地址，必须使用 `/all` 端点 |
+| `JIAN_ENABLED` | `true` | 是否启用 Jian Project 多源通道 |
+| `JIAN_PRIMARY_WEBSOCKET_URL` | `wss://api.sismotide.top/all` | Jian Project 主服务器 `/all` 聚合地址 |
+| `JIAN_BACKUP_WEBSOCKET_URL` | `wss://api.jianproject.cloud/all` | Jian Project 备用服务器 `/all` 聚合地址（留空表示不启用备服） |
+| `JIAN_SERVER_PREFERENCE` | `auto` | 主备连接偏好：`auto`（自动切换并保持可用节点）/ `primary_first` / `backup_first` |
+| `JIAN_PRIMARY_AUTH_URL` | `https://auth.sismotide.top` | Jian Project 主鉴权服务地址（用于登录密钥兑换及主服换取访问令牌） |
+| `JIAN_BACKUP_AUTH_URL` | `https://auth.jianproject.cloud` | Jian Project 备用鉴权服务地址（连接备服时自动向该地址换取访问令牌） |
+| `JIAN_REFRESH_TOKEN` | (空) | Jian Project 长期 Token（`rt_...`，有效期约 180 天）；与 `JIAN_LOGIN_KEY` 二选一 |
+| `JIAN_LOGIN_KEY` | (空) | 在 `https://auth.sismotide.top/` 自助申请的一次性登录密钥（`lk_...`），首次启动自动兑换 `rt_...` 并落盘 |
+| `JIAN_TOKEN_STORE_PATH` | `<DB_PATH目录>/jian-project-token.json` | 自动兑换后的长期 Token 持久化文件（Unix 权限 `0600`） |
+| `JIAN_TYPHOON_POLL_SECONDS` | `120` | Jian Project 活跃台风接口 `/get/typhoon.json` 轮询间隔秒数，`0` 为关闭，非 `0` 须 `>= 10` |
+| `FANSTUDIO_ENABLED` | `false` | 是否启用历史 FAN Studio 通道（官方多源已停运，默认关闭；存量 `fanstudio.*` 白名单订阅会自动兼容映射到 `jian.*`） |
+| `FANSTUDIO_WEBSOCKET_URL` | `wss://ws.fanstudio.tech/all` | 历史 FAN Studio 聚合 WebSocket 地址（仅在 `FANSTUDIO_ENABLED=true` 时生效） |
 | `RECONNECT_MIN_SECONDS` | `1` | 重连最小间隔秒数 |
 | `RECONNECT_MAX_SECONDS` | `30` | 指数退避重连最大间隔秒数 |
 | `PUSH_UPDATES` | `false` | 是否推送同一事件的后续报告 |
@@ -132,7 +143,7 @@ vim .env
 | `GET` | `/api/subscription-options` | 返回灾害类别、来源目录和默认阈值 | `200` |
 | `DELETE` | `/api/unsubscribe` | 按 Bark 服务与 Key 删除订阅 | `200` |
 | `GET` | `/api/stats` | 返回订阅总数 | `200` |
-| `GET` | `/api/status` | 返回两个渠道的连接、消息、解析错误、重连和队列背压指标 | `200` |
+| `GET` | `/api/status` | 返回 Wolfx、Jian Project（含当前活跃主备节点）及历史 FAN Studio 渠道的连接、消息、解析错误、重连和队列背压指标 | `200` |
 | `GET` | `/health` | 健康检查 | `200` |
 
 ### `POST /api/subscribe`
@@ -165,7 +176,7 @@ vim .env
     },
     {
       "category": "earthquake_report",
-      "sources": { "mode": "include", "ids": ["fanstudio.cenc", "fanstudio.usgs"] },
+      "sources": { "mode": "include", "ids": ["jian.cenc", "jian.usgs"] },
       "min_magnitude": 4.5
     },
     {
@@ -298,6 +309,6 @@ vim .env
 ## 致谢
 
 - 数据源：[wolfx.jp](https://ws-api.wolfx.jp)
-- 数据源：[FAN Studio](https://api.fanstudio.tech/doc/ws-api/#home)
+- 数据源：[Jian Project](https://api.sismotide.top/)
 - 推送服务：[Bark](https://github.com/Finb/Bark)
 - 国界数据：[OpenStreetMap contributors](https://www.openstreetmap.org/copyright)，通过 `country-boundaries` 离线数据集提供

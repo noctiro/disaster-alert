@@ -15,6 +15,7 @@ const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct FanStudioSource {
+    enabled: bool,
     dispatcher: DisasterDispatcher,
     websocket_url: String,
     reconnect_min: Duration,
@@ -29,6 +30,7 @@ impl FanStudioSource {
         runtime_status: RuntimeStatus,
     ) -> Self {
         Self {
+            enabled: config.fanstudio_enabled,
             dispatcher,
             websocket_url: config.fanstudio_websocket_url.clone(),
             reconnect_min: Duration::from_secs(config.reconnect_min_seconds),
@@ -38,6 +40,16 @@ impl FanStudioSource {
     }
 
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        if !self.enabled {
+            tracing::info!(event = "fanstudio.disabled", "fanstudio.disabled");
+            while !*shutdown.borrow() {
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+            self.runtime_status.fanstudio().set_connected(false);
+            return Ok(());
+        }
         let mut delay = self.reconnect_min;
         loop {
             if *shutdown.borrow() {

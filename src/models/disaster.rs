@@ -70,17 +70,24 @@ impl DisasterEvent {
 }
 use std::fmt;
 
+/// 上游灾害数据源渠道
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProviderChannel {
+    /// Wolfx 地震预警渠道
     Wolfx,
+    /// FAN Studio 历史聚合渠道（上游多源已停运，保留以兼容旧配置）
     FanStudio,
+    /// Jian Project 多源聚合渠道（支持主备切换与令牌鉴权）
+    JianProject,
 }
 
 impl ProviderChannel {
+    /// 返回渠道的稳定字符串标识
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Wolfx => "wolfx",
             Self::FanStudio => "fanstudio",
+            Self::JianProject => "jian",
         }
     }
 }

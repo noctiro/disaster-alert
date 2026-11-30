@@ -658,6 +658,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn correlates_wolfx_and_jian_jma_eew_across_time_formats() {
+        let aggregator = EventAggregator::new(Duration::from_secs(60));
+        let mut wolfx = earthquake("wolfx.jma_eew", "wolfx-jma", 1, 36.5);
+        wolfx.occurred_at = "2026-08-20 08:38:21".to_string();
+        let mut jian = earthquake("jian.jma-eew", "jian-jma", 1, 36.55);
+        jian.channel = ProviderChannel::JianProject;
+        jian.occurred_at = "2026-08-20T08:38:21+09:00".to_string();
+
+        assert_eq!(parse_event_epoch(&wolfx), parse_event_epoch(&jian));
+        let first = aggregator.correlate(&wolfx).await;
+        let second = aggregator.correlate(&jian).await;
+        assert_eq!(first, second);
+    }
+
+    #[tokio::test]
     async fn does_not_correlate_distant_earthquakes() {
         let aggregator = EventAggregator::new(Duration::from_secs(60));
         let first = aggregator

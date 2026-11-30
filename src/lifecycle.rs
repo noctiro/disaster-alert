@@ -1,5 +1,5 @@
 use crate::db::Database;
-use crate::providers::{FanStudioSource, WolfxSource};
+use crate::providers::{FanStudioSource, JianSource, WolfxSource};
 use crate::services::DisasterDispatcher;
 use anyhow::{Context, Result};
 use axum::Router;
@@ -19,6 +19,7 @@ enum TaskKind {
     Dispatcher,
     Wolfx,
     FanStudio,
+    JianProject,
 }
 
 struct ManagedTask {
@@ -67,6 +68,7 @@ struct ManagedTasks {
     dispatcher: ManagedTask,
     wolfx: ManagedTask,
     fanstudio: ManagedTask,
+    jian: ManagedTask,
 }
 
 impl ManagedTasks {
@@ -75,12 +77,14 @@ impl ManagedTasks {
         dispatcher: JoinHandle<TaskResult>,
         wolfx: JoinHandle<TaskResult>,
         fanstudio: JoinHandle<TaskResult>,
+        jian: JoinHandle<TaskResult>,
     ) -> Self {
         Self {
             server: ManagedTask::new(server),
             dispatcher: ManagedTask::new(dispatcher),
             wolfx: ManagedTask::new(wolfx),
             fanstudio: ManagedTask::new(fanstudio),
+            jian: ManagedTask::new(jian),
         }
     }
 
@@ -90,11 +94,12 @@ impl ManagedTasks {
             TaskKind::Dispatcher => self.dispatcher.mark_completed(),
             TaskKind::Wolfx => self.wolfx.mark_completed(),
             TaskKind::FanStudio => self.fanstudio.mark_completed(),
+            TaskKind::JianProject => self.jian.mark_completed(),
         }
     }
 
     fn providers_completed(&self) -> bool {
-        self.wolfx.completed && self.fanstudio.completed
+        self.wolfx.completed && self.fanstudio.completed && self.jian.completed
     }
 
     fn all_completed(&self) -> bool {
@@ -102,20 +107,23 @@ impl ManagedTasks {
             && self.dispatcher.completed
             && self.wolfx.completed
             && self.fanstudio.completed
+            && self.jian.completed
     }
 
     async fn abort_and_reap(&mut self) -> Result<()> {
-        let (server_result, dispatcher_result, wolfx_result, fanstudio_result) = tokio::join!(
+        let (server_result, dispatcher_result, wolfx_result, fanstudio_result, jian_result) = tokio::join!(
             self.server.abort_and_reap(),
             self.dispatcher.abort_and_reap(),
             self.wolfx.abort_and_reap(),
             self.fanstudio.abort_and_reap(),
+            self.jian.abort_and_reap(),
         );
         let mut errors = Vec::new();
         collect_task_result(server_result, &mut errors);
         collect_task_result(dispatcher_result, &mut errors);
         collect_task_result(wolfx_result, &mut errors);
         collect_task_result(fanstudio_result, &mut errors);
+        collect_task_result(jian_result, &mut errors);
         finish_task_results(errors)
     }
 }
@@ -173,15 +181,26 @@ impl ShutdownSignals {
     }
 }
 
+/// 交由生命周期协调器统一托管的上游数据源集合
+pub(crate) struct ProviderSources {
+    pub(crate) wolfx: WolfxSource,
+    pub(crate) fanstudio: FanStudioSource,
+    pub(crate) jian: JianSource,
+}
+
 pub(crate) async fn run_until_shutdown(
     listener: tokio::net::TcpListener,
     app: Router,
     db: Database,
     dispatcher: DisasterDispatcher,
-    wolfx: WolfxSource,
-    fanstudio: FanStudioSource,
+    providers: ProviderSources,
     shutdown_timeout: Duration,
 ) -> Result<()> {
+    let ProviderSources {
+        wolfx,
+        fanstudio,
+        jian,
+    } = providers;
     let mut shutdown_signals = ShutdownSignals::new()?;
     let dispatcher_for_shutdown = dispatcher.clone();
     let (provider_shutdown, provider_shutdown_receiver) = watch::channel(false);
@@ -197,12 +216,19 @@ pub(crate) async fn run_until_shutdown(
             .context("Wolfx provider failed")?;
         Ok("Wolfx provider")
     });
+    let fanstudio_shutdown = provider_shutdown_receiver.clone();
     let fanstudio_task = tokio::spawn(async move {
         fanstudio
-            .run(provider_shutdown_receiver)
+            .run(fanstudio_shutdown)
             .await
             .context("Fan Studio provider failed")?;
         Ok("Fan Studio provider")
+    });
+    let jian_task = tokio::spawn(async move {
+        jian.run(provider_shutdown_receiver)
+            .await
+            .context("Jian Project provider failed")?;
+        Ok("Jian Project provider")
     });
     let (http_shutdown, http_shutdown_receiver) = oneshot::channel();
     let server_task = tokio::spawn(async move {
@@ -214,7 +240,13 @@ pub(crate) async fn run_until_shutdown(
             .context("HTTP server failed")?;
         Ok::<_, anyhow::Error>("HTTP server")
     });
-    let mut tasks = ManagedTasks::new(server_task, dispatcher_task, wolfx_task, fanstudio_task);
+    let mut tasks = ManagedTasks::new(
+        server_task,
+        dispatcher_task,
+        wolfx_task,
+        fanstudio_task,
+        jian_task,
+    );
 
     let (run_result, completed_task) = tokio::select! {
         signal = shutdown_signals.recv() => (signal, None),
@@ -233,6 +265,10 @@ pub(crate) async fn run_until_shutdown(
         result = &mut tasks.fanstudio.handle => (
             unexpected_task_completion(result),
             Some(TaskKind::FanStudio),
+        ),
+        result = &mut tasks.jian.handle => (
+            unexpected_task_completion(result),
+            Some(TaskKind::JianProject),
         ),
     };
     if let Some(task) = completed_task {
@@ -308,6 +344,7 @@ async fn drain_tasks(
         let dispatcher_pending = dispatcher_closed && !tasks.dispatcher.completed;
         let wolfx_pending = !tasks.wolfx.completed;
         let fanstudio_pending = !tasks.fanstudio.completed;
+        let jian_pending = !tasks.jian.completed;
         tokio::select! {
             result = &mut tasks.server.handle, if server_pending => {
                 tasks.server.collect_completion(result, &mut errors);
@@ -320,6 +357,9 @@ async fn drain_tasks(
             }
             result = &mut tasks.fanstudio.handle, if fanstudio_pending => {
                 tasks.fanstudio.collect_completion(result, &mut errors);
+            }
+            result = &mut tasks.jian.handle, if jian_pending => {
+                tasks.jian.collect_completion(result, &mut errors);
             }
             () = &mut deadline => {
                 tracing::warn!(event = "server.shutdown_timed_out", timeout_seconds = timeout.as_secs(), "server.shutdown_timed_out");

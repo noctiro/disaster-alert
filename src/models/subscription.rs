@@ -198,10 +198,14 @@ pub enum SourceSelection {
 }
 
 impl SourceSelection {
+    /// 判断指定来源 ID 是否在订阅范围内；若历史订阅包含旧 FAN Studio 来源 ID，
+    /// 则自动桥接匹配对应的 Jian Project 来源，避免存量订阅在渠道迁移后断流
     pub fn includes(&self, source: &str) -> bool {
         match self {
             Self::All => true,
-            Self::Include { ids } => ids.iter().any(|id| id == source),
+            Self::Include { ids } => ids.iter().any(|id| {
+                id == source || crate::source_registry::legacy_equivalent(id) == Some(source)
+            }),
         }
     }
 }
@@ -725,5 +729,43 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn legacy_fanstudio_allowlists_remain_valid_and_match_jian_sources() {
+        let legacy = subscription(vec![
+            AlertRule::EarthquakeWarning {
+                sources: SourceSelection::Include {
+                    ids: vec!["fanstudio.jma".to_string()],
+                },
+                estimated_intensity_bands: vec![IntensityBand {
+                    min: 3,
+                    max: 7,
+                    interruption_level: InterruptionLevel::Critical,
+                }],
+            },
+            AlertRule::EarthquakeReport {
+                sources: SourceSelection::Include {
+                    ids: vec!["fanstudio.cenc".to_string()],
+                },
+                min_magnitude: 4.5,
+                scope: EarthquakeReportScope::All,
+                max_distance_km: 300.0,
+            },
+            AlertRule::WeatherWarning {
+                sources: SourceSelection::Include {
+                    ids: vec!["fanstudio.weatheralarm".to_string()],
+                },
+                min_severity: 2,
+                fallback_radius_km: 100.0,
+            },
+        ]);
+
+        assert!(legacy.validate().is_ok());
+        assert!(legacy.source_enabled(DisasterCategory::EarthquakeWarning, "jian.jma-eew"));
+        assert!(!legacy.source_enabled(DisasterCategory::EarthquakeWarning, "jian.cea"));
+        assert!(legacy.source_enabled(DisasterCategory::EarthquakeReport, "jian.cenc"));
+        assert!(!legacy.source_enabled(DisasterCategory::EarthquakeReport, "jian.usgs"));
+        assert!(legacy.source_enabled(DisasterCategory::WeatherWarning, "jian.weather"));
     }
 }

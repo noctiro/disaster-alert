@@ -76,6 +76,7 @@ struct EventQueueState {
     next_sequence: u64,
     wolfx_depth: usize,
     fanstudio_depth: usize,
+    jian_depth: usize,
 }
 
 impl DisasterDispatcher {
@@ -583,6 +584,7 @@ impl EventQueueState {
         match channel {
             ProviderChannel::Wolfx => self.wolfx_depth += 1,
             ProviderChannel::FanStudio => self.fanstudio_depth += 1,
+            ProviderChannel::JianProject => self.jian_depth += 1,
         }
     }
 
@@ -592,12 +594,14 @@ impl EventQueueState {
             ProviderChannel::FanStudio => {
                 self.fanstudio_depth = self.fanstudio_depth.saturating_sub(1)
             }
+            ProviderChannel::JianProject => self.jian_depth = self.jian_depth.saturating_sub(1),
         }
     }
 
     fn publish_depths(&self, status: &RuntimeStatus) {
         status.wolfx().set_queue_depth(self.wolfx_depth);
         status.fanstudio().set_queue_depth(self.fanstudio_depth);
+        status.jian().set_queue_depth(self.jian_depth);
     }
 }
 
@@ -876,6 +880,7 @@ fn snapshot_is_stale(event: &DisasterEvent, stale_origin_seconds: i64) -> bool {
         DisasterCategory::EarthquakeWarning
             | DisasterCategory::EarthquakeReport
             | DisasterCategory::WeatherWarning
+            | DisasterCategory::Tsunami
     );
     freshness_required
         && match event_age_seconds(event) {

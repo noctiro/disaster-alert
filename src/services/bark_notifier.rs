@@ -343,9 +343,12 @@ impl BarkNotifier {
         .filter(|region| !region.is_empty())
         .map(ToOwned::to_owned)
         .collect();
+        let channel = crate::source_registry::find(&source)
+            .map(|definition| definition.channel)
+            .unwrap_or(ProviderChannel::JianProject);
         let event = DisasterEvent {
             category,
-            channel: ProviderChannel::FanStudio,
+            channel,
             source,
             event_id: "rule-test".to_string(),
             revision: "1".to_string(),

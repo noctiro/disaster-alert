@@ -17,7 +17,7 @@ use axum::{
 };
 use config::{Config, load_dotenv};
 use db::Database;
-use providers::{FanStudioSource, WolfxSource};
+use providers::{FanStudioSource, JianSource, WolfxSource};
 use routes::{
     AppState, bark_urls_handler, health_handler, index_handler, location_search_handler,
     reverse_geocode_handler, stats_handler, status_handler, subscribe_handler,
@@ -67,7 +67,15 @@ async fn run() -> Result<()> {
         server_port = config.server_port,
         db_path = %config.db_path,
         wolfx_websocket_url = %config.wolfx_websocket_url,
+        fanstudio_enabled = config.fanstudio_enabled,
         fanstudio_websocket_url = %config.fanstudio_websocket_url,
+        jian_enabled = config.jian_enabled,
+        jian_primary_websocket_url = %config.jian_primary_websocket_url,
+        jian_backup_websocket_url = ?config.jian_backup_websocket_url,
+        jian_server_preference = config.jian_server_preference.as_str(),
+        jian_has_refresh_token = config.jian_refresh_token.is_some(),
+        jian_has_login_key = config.jian_login_key.is_some(),
+        jian_typhoon_poll_seconds = config.jian_typhoon_poll_seconds,
         max_concurrent_notifications = config.max_concurrent_notifications,
         http_pool_size = config.http_pool_size,
         "config.loaded"
@@ -157,13 +165,18 @@ async fn run() -> Result<()> {
     );
     let wolfx = WolfxSource::new(&config, dispatcher.clone(), runtime_status.clone());
     let fanstudio = FanStudioSource::new(&config, dispatcher.clone(), runtime_status.clone());
+    let jian = JianSource::new(&config, dispatcher.clone(), runtime_status.clone())
+        .context("failed to initialize Jian Project provider")?;
     lifecycle::run_until_shutdown(
         listener,
         app,
         db,
         dispatcher,
-        wolfx,
-        fanstudio,
+        lifecycle::ProviderSources {
+            wolfx,
+            fanstudio,
+            jian,
+        },
         Duration::from_secs(config.shutdown_timeout_seconds),
     )
     .await

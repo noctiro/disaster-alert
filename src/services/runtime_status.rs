@@ -1,18 +1,27 @@
 use crate::models::ProviderChannel;
 use serde::Serialize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const ACTIVE_SERVER_NONE: u8 = 0;
+const ACTIVE_SERVER_PRIMARY: u8 = 1;
+const ACTIVE_SERVER_BACKUP: u8 = 2;
+
+/// 运行期多渠道连接与队列指标聚合器
 #[derive(Clone, Default)]
 pub struct RuntimeStatus {
     wolfx: Arc<ChannelMetrics>,
     fanstudio: Arc<ChannelMetrics>,
+    jian: Arc<ChannelMetrics>,
 }
 
+/// 单个上游渠道的无锁运行指标
 #[derive(Default)]
 pub struct ChannelMetrics {
     connected: AtomicBool,
+    /// 当前活跃主备节点标记（0=无/不适用, 1=primary, 2=backup）
+    active_server: AtomicU8,
     last_message_epoch_ms: AtomicU64,
     reconnects: AtomicU64,
     messages: AtomicU64,
@@ -23,15 +32,20 @@ pub struct ChannelMetrics {
     notifications_failed: AtomicU64,
 }
 
+/// `/api/status` 返回的运行状态快照
 #[derive(Serialize)]
 pub struct RuntimeStatusSnapshot {
     pub wolfx: ChannelSnapshot,
     pub fanstudio: ChannelSnapshot,
+    pub jian: ChannelSnapshot,
 }
 
+/// 单渠道序列化快照
 #[derive(Serialize)]
 pub struct ChannelSnapshot {
     pub connected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_server: Option<&'static str>,
     pub last_message_epoch_ms: Option<u64>,
     pub reconnects: u64,
     pub messages: u64,
@@ -43,10 +57,12 @@ pub struct ChannelSnapshot {
 }
 
 impl RuntimeStatus {
+    /// 按渠道标识获取对应指标实例
     pub fn channel(&self, channel: ProviderChannel) -> &ChannelMetrics {
         match channel {
             ProviderChannel::Wolfx => &self.wolfx,
             ProviderChannel::FanStudio => &self.fanstudio,
+            ProviderChannel::JianProject => &self.jian,
         }
     }
 
@@ -58,10 +74,16 @@ impl RuntimeStatus {
         &self.fanstudio
     }
 
+    pub fn jian(&self) -> &ChannelMetrics {
+        &self.jian
+    }
+
+    /// 导出全部渠道的当前状态快照
     pub fn snapshot(&self) -> RuntimeStatusSnapshot {
         RuntimeStatusSnapshot {
             wolfx: self.wolfx.snapshot(),
             fanstudio: self.fanstudio.snapshot(),
+            jian: self.jian.snapshot(),
         }
     }
 }
@@ -69,6 +91,20 @@ impl RuntimeStatus {
 impl ChannelMetrics {
     pub fn set_connected(&self, connected: bool) {
         self.connected.store(connected, Ordering::Relaxed);
+        if !connected {
+            self.active_server
+                .store(ACTIVE_SERVER_NONE, Ordering::Relaxed);
+        }
+    }
+
+    /// 更新当前活跃节点（主服或备服）；断开时传 `None` 清除
+    pub fn set_active_server(&self, server: Option<&str>) {
+        let code = match server {
+            Some("primary") => ACTIVE_SERVER_PRIMARY,
+            Some("backup") => ACTIVE_SERVER_BACKUP,
+            _ => ACTIVE_SERVER_NONE,
+        };
+        self.active_server.store(code, Ordering::Relaxed);
     }
 
     pub fn record_message(&self) {
@@ -103,8 +139,14 @@ impl ChannelMetrics {
 
     fn snapshot(&self) -> ChannelSnapshot {
         let last_message = self.last_message_epoch_ms.load(Ordering::Relaxed);
+        let active_server = match self.active_server.load(Ordering::Relaxed) {
+            ACTIVE_SERVER_PRIMARY => Some("primary"),
+            ACTIVE_SERVER_BACKUP => Some("backup"),
+            _ => None,
+        };
         ChannelSnapshot {
             connected: self.connected.load(Ordering::Relaxed),
+            active_server,
             last_message_epoch_ms: (last_message != 0).then_some(last_message),
             reconnects: self.reconnects.load(Ordering::Relaxed),
             messages: self.messages.load(Ordering::Relaxed),

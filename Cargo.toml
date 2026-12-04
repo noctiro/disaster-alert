@@ -19,6 +19,11 @@ name = "disaster-alert"
 path = "src/main.rs"
 
 [[bin]]
+name = "test-alert"
+path = "src/bin/test_alert.rs"
+required-features = ["benchmarks"]
+
+[[bin]]
 name = "disaster-alert-migrate"
 path = "src/bin/disaster_alert_migrate.rs"
 required-features = ["migration"]

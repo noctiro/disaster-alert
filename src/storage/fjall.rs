@@ -739,6 +739,111 @@ impl FjallStorage {
             .context("failed to commit compiled subscription")
     }
 
+    /// Recompiles every active subscription when the source registry changed.
+    ///
+    /// `CompiledSubscription` encodes source membership as registry ordinals and
+    /// is persisted, so removing or reordering a source silently rewrites which
+    /// provider a stored rule matches. Recompiling from the stored subscription
+    /// (which keeps source ids as strings) restores the intended meaning.
+    pub(crate) fn sync_source_registry(&self) -> Result<usize> {
+        let fingerprint = crate::source_registry::fingerprint();
+        if self.meta.get(SOURCE_REGISTRY_FINGERPRINT_KEY)?.as_deref() == Some(&fingerprint[..]) {
+            return Ok(0);
+        }
+        let _lock = self
+            .subscription_lock
+            .lock()
+            .map_err(|error| anyhow::anyhow!("Fjall mutation lock poisoned: {error}"))?;
+        if self.meta.get(SOURCE_REGISTRY_FINGERPRINT_KEY)?.as_deref() == Some(&fingerprint[..]) {
+            return Ok(0);
+        }
+
+        let mut records = Vec::new();
+        for item in self.subscriptions.iter() {
+            records.push(decode::<StoredSubscription>(&item.value()?)?);
+        }
+
+        let mut batch = self.db.batch();
+        let mut recompiled = 0usize;
+        let mut retired_ids = 0usize;
+        let mut retired_subscriptions = 0usize;
+        for mut record in records.into_iter().filter(|record| record.active) {
+            let summary = record.subscription.drop_retired_sources();
+            if summary.changed() {
+                retired_ids = retired_ids.saturating_add(summary.removed_ids);
+                let previous = self.compiled_subscription(record.id)?;
+                if let Some(previous) = previous.as_ref() {
+                    remove_postings(&self.postings, &mut batch, previous)?;
+                }
+                if record.subscription.alerts.is_empty() {
+                    // Every rule pointed at a provider that no longer exists, so
+                    // the subscription has nothing left to notify about.
+                    record.active = false;
+                    batch.remove(&self.compiled_subscriptions, record.id.0.to_be_bytes());
+                    batch.insert(
+                        &self.subscriptions,
+                        record.id.0.to_be_bytes(),
+                        encode(&record)?,
+                    );
+                    retired_subscriptions = retired_subscriptions.saturating_add(1);
+                    continue;
+                }
+                record.generation = record.generation.saturating_add(1);
+                batch.insert(
+                    &self.subscriptions,
+                    record.id.0.to_be_bytes(),
+                    encode(&record)?,
+                );
+            }
+            let compiled = match SubscriptionCompiler::compile(
+                record.id,
+                record.destination_id,
+                record.generation,
+                &record.subscription,
+            ) {
+                Ok(compiled) => compiled,
+                Err(error) => {
+                    // Never let one unreadable legacy subscription abort startup.
+                    tracing::warn!(
+                        event = "subscriptions.recompile_failed",
+                        subscription_id = record.id.0,
+                        error = ?error,
+                        "subscriptions.recompile_failed"
+                    );
+                    record.active = false;
+                    batch.remove(&self.compiled_subscriptions, record.id.0.to_be_bytes());
+                    batch.insert(
+                        &self.subscriptions,
+                        record.id.0.to_be_bytes(),
+                        encode(&record)?,
+                    );
+                    retired_subscriptions = retired_subscriptions.saturating_add(1);
+                    continue;
+                }
+            };
+            insert_postings(&self.postings, &mut batch, &compiled)?;
+            batch.insert(
+                &self.compiled_subscriptions,
+                record.id.0.to_be_bytes(),
+                encode(&compiled)?,
+            );
+            recompiled = recompiled.saturating_add(1);
+        }
+        batch.insert(&self.meta, SOURCE_REGISTRY_FINGERPRINT_KEY, fingerprint);
+        batch
+            .commit()
+            .context("failed to recompile subscriptions for the current source registry")?;
+        if retired_ids > 0 {
+            tracing::warn!(
+                event = "subscriptions.retired_sources",
+                retired_ids,
+                retired_subscriptions,
+                "subscriptions.retired_sources"
+            );
+        }
+        Ok(recompiled)
+    }
+
     pub(crate) fn compiled_subscription(
         &self,
         id: SubscriptionId,
@@ -876,7 +981,7 @@ impl FjallStorage {
         Ok(count)
     }
 
-    #[cfg(feature = "migration")]
+    #[cfg(any(feature = "migration", feature = "benchmarks"))]
     pub(crate) fn active_subscriptions(&self) -> Result<Vec<StoredSubscription>> {
         let mut records = Vec::new();
         for item in self.subscriptions.iter() {
@@ -2024,9 +2129,13 @@ fn delivery_batch_key(state: u8, id: u64) -> [u8; 9] {
     key
 }
 
+const SOURCE_REGISTRY_FINGERPRINT_KEY: &[u8] = b"registry:source-fingerprint";
+
 fn cursor_key(provider: ProviderChannel, stream: &str) -> Vec<u8> {
     let mut key = Vec::with_capacity(9 + stream.len());
     key.extend_from_slice(b"cursor:");
+    // The retired channel keeps its original cursor id so cursors written by
+    // earlier releases stay addressable.
     key.push(match provider {
         ProviderChannel::Wolfx => 1,
         ProviderChannel::FanStudio => 2,
@@ -2310,6 +2419,95 @@ mod tests {
         Ok(())
     }
 
+    fn legacy_record(storage: &FjallStorage, ids: Vec<&str>) -> Result<StoredSubscription> {
+        let subscription = Subscription::new(
+            NotificationDestination::Bark {
+                base_url: "https://api.day.app".to_string(),
+                device_key: "device1".to_string(),
+            },
+            vec![MonitoringTarget {
+                label: "home".to_string(),
+                point: GeoPoint {
+                    latitude: 31.2,
+                    longitude: 121.5,
+                },
+                region: Default::default(),
+            }],
+            vec![AlertRule::EarthquakeWarning {
+                sources: SourceSelection::Include {
+                    ids: ids.into_iter().map(str::to_string).collect(),
+                },
+                estimated_intensity_bands: vec![IntensityBand {
+                    min: 0,
+                    max: 7,
+                    interruption_level: InterruptionLevel::Active,
+                }],
+            }],
+        );
+        let record = StoredSubscription {
+            id: SubscriptionId(storage.next_id("subscription")?),
+            destination_id: DestinationNumericId(storage.next_id("destination")?),
+            generation: 1,
+            active: true,
+            subscription: subscription.clone(),
+        };
+        storage
+            .subscriptions
+            .insert(record.id.0.to_be_bytes(), encode(&record)?)?;
+        storage
+            .subscriptions_by_destination
+            .insert(destination_key(&subscription), record.id.0.to_be_bytes())?;
+        storage
+            .meta
+            .insert(SOURCE_REGISTRY_FINGERPRINT_KEY, b"stale".to_vec())?;
+        Ok(record)
+    }
+
+    #[test]
+    fn source_registry_drift_drops_retired_ids_and_recompiles() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let storage = FjallStorage::open(directory.path())?;
+        let mixed = legacy_record(&storage, vec!["fanstudio.jma", "wolfx.cenc_eew"])?;
+        let retired_only = legacy_record(&storage, vec!["fanstudio.jma"])?;
+
+        // Two active records were recompiled or retired.
+        anyhow::ensure!(storage.sync_source_registry()? == 1);
+
+        let kept = storage
+            .stored_subscription(mixed.id)?
+            .context("missing sanitized subscription")?;
+        anyhow::ensure!(kept.active);
+        anyhow::ensure!(kept.generation == 2);
+        let AlertRule::EarthquakeWarning { sources, .. } = &kept.subscription.alerts[0] else {
+            anyhow::bail!("unexpected sanitized rule");
+        };
+        let SourceSelection::Include { ids } = sources else {
+            anyhow::bail!("sanitized rule lost its include list");
+        };
+        anyhow::ensure!(ids == &["wolfx.cenc_eew".to_string()]);
+
+        let expected_bit = 1_u64 << (crate::subscriptions::source_id("wolfx.cenc_eew").0 - 1);
+        let compiled = storage
+            .compiled_subscription(mixed.id)?
+            .context("missing recompiled subscription")?;
+        anyhow::ensure!(
+            compiled
+                .rules
+                .iter()
+                .all(|rule| !rule.wildcard_source && rule.source_mask & expected_bit != 0)
+        );
+
+        let retired = storage
+            .stored_subscription(retired_only.id)?
+            .context("missing retired subscription")?;
+        anyhow::ensure!(!retired.active);
+        anyhow::ensure!(storage.compiled_subscription(retired_only.id)?.is_none());
+
+        // A restart with an unchanged registry must not rewrite anything.
+        anyhow::ensure!(storage.sync_source_registry()? == 0);
+        Ok(())
+    }
+
     #[test]
     fn empty_recovery_scans_return_no_work() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -2430,14 +2628,7 @@ mod tests {
         index: usize,
         category: DisasterCategory,
     ) -> Subscription {
-        let source = test_source(category, random.index(3));
-        let sources = if random.index(2) == 0 {
-            SourceSelection::All
-        } else {
-            SourceSelection::Include {
-                ids: vec![source.id.to_string()],
-            }
-        };
+        let sources = test_selectable_sources(category, random);
         let rule = match category {
             DisasterCategory::EarthquakeWarning => AlertRule::EarthquakeWarning {
                 sources,
@@ -2543,6 +2734,25 @@ mod tests {
         }
     }
 
+    fn test_selectable_sources(
+        category: DisasterCategory,
+        random: &mut TestRandom,
+    ) -> SourceSelection {
+        let selectable = crate::source_registry::SOURCES
+            .iter()
+            .filter(|source| !source.hidden && source.category == category)
+            .collect::<Vec<_>>();
+        // Categories without a public provider keep the wildcard selection;
+        // reserved sources must never be addressable by a subscriber.
+        if selectable.is_empty() || random.index(2) == 0 {
+            SourceSelection::All
+        } else {
+            SourceSelection::Include {
+                ids: vec![selectable[random.index(selectable.len())].id.to_string()],
+            }
+        }
+    }
+
     fn test_source(
         category: DisasterCategory,
         offset: usize,
@@ -2599,6 +2809,7 @@ mod tests {
                 incident_id,
                 event_revision,
                 created_at_ms: 1,
+                correction: None,
             })?,
         )?;
         Ok(())
@@ -2615,6 +2826,7 @@ mod tests {
             category: DisasterCategory::EarthquakeReport,
             shard: 0,
             created_at_ms: 1,
+            correction: None,
             rows: vec![delivery_row(1), delivery_row(2)],
         };
         stage_match_job(
@@ -2678,6 +2890,7 @@ mod tests {
             category: DisasterCategory::EarthquakeReport,
             shard: 0,
             created_at_ms: 1,
+            correction: None,
             rows: vec![delivery_row(1), delivery_row(2)],
         };
         stage_match_job(
@@ -2727,6 +2940,7 @@ mod tests {
             category: DisasterCategory::EarthquakeReport,
             shard: 0,
             created_at_ms: 1,
+            correction: None,
             rows: vec![row],
         };
         stage_match_job(
@@ -2802,11 +3016,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         {
             let storage = FjallStorage::open(directory.path())?;
-            storage.ingest_with_cursor(
-                ProviderChannel::FanStudio,
-                vec![correlated_event()],
-                None,
-            )?;
+            storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![correlated_event()], None)?;
             storage.persist()?;
         }
 
@@ -2830,6 +3040,7 @@ mod tests {
             category: DisasterCategory::EarthquakeReport,
             shard: 0,
             created_at_ms: 1,
+            correction: None,
             rows: vec![row],
         };
         {
@@ -2904,8 +3115,8 @@ mod tests {
     fn correlated_event() -> DisasterEvent {
         DisasterEvent {
             category: DisasterCategory::EarthquakeReport,
-            channel: ProviderChannel::FanStudio,
-            source: "fanstudio.cenc".to_string(),
+            channel: ProviderChannel::Wolfx,
+            source: "internal.report".to_string(),
             event_id: "retention-event".to_string(),
             revision: "1".to_string(),
             report_num: 1,
@@ -2929,7 +3140,7 @@ mod tests {
     fn unmatched_result_removes_incident_event_and_reverse_indexes() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let storage = FjallStorage::open(directory.path())?;
-        storage.ingest_with_cursor(ProviderChannel::FanStudio, vec![correlated_event()], None)?;
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![correlated_event()], None)?;
         let job = EventCoordinator::new(storage.clone())
             .process_next()?
             .context("missing match job")?;
@@ -2958,7 +3169,7 @@ mod tests {
         let mut second = first.clone();
         second.report_num = 2;
         second.revision = "2".to_string();
-        storage.ingest_with_cursor(ProviderChannel::FanStudio, vec![first, second], None)?;
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![first, second], None)?;
         let coordinator = EventCoordinator::new(storage.clone());
         let first_job = coordinator.process_next()?.context("missing first job")?;
         let second_job = coordinator.process_next()?.context("missing second job")?;
@@ -2981,7 +3192,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let storage = FjallStorage::open(directory.path())?;
         let first = correlated_event();
-        storage.ingest_with_cursor(ProviderChannel::FanStudio, vec![first.clone()], None)?;
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![first.clone()], None)?;
         let coordinator = EventCoordinator::new(storage.clone());
         let first_job = coordinator.process_next()?.context("missing first job")?;
         let batch = DeliveryBatch {
@@ -2991,6 +3202,7 @@ mod tests {
             category: first.category,
             shard: 0,
             created_at_ms: first_job.created_at_ms,
+            correction: None,
             rows: vec![delivery_row(1)],
         };
         storage.commit_match_batches(first_job.id, &[batch])?;
@@ -3003,7 +3215,7 @@ mod tests {
         let mut update = first;
         update.report_num = 2;
         update.revision = "2".to_string();
-        storage.ingest_with_cursor(ProviderChannel::FanStudio, vec![update], None)?;
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![update], None)?;
         let second_job = coordinator.process_next()?.context("missing second job")?;
         storage.commit_match_batches(second_job.id, &[])?;
 

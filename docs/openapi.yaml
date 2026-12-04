@@ -18,6 +18,8 @@ tags:
     description: 前端配置与辅助数据
   - name: Operations
     description: 服务状态与健康检查
+  - name: Incidents
+    description: 通知详情页数据
 paths:
   /api/subscribe:
     post:
@@ -182,6 +184,48 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /incidents/{incident_id}/notifications/{token}/magnitude:
+    get:
+      tags: [Incidents]
+      operationId: incidentMagnitude
+      summary: 读取详情页对应事件的最新震级
+      description: |
+        详情页令牌即访问凭据。仅返回同一来源事件的最新震级与报告状态，
+        不返回位置、订阅规则或其他用户数据。
+      parameters:
+        - name: incident_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 最新震级
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [magnitude, report_num, final_report, cancel]
+                properties:
+                  magnitude:
+                    type: number
+                    nullable: true
+                  report_num:
+                    type: integer
+                    minimum: 0
+                  final_report:
+                    type: boolean
+                  cancel:
+                    type: boolean
+        "404":
+          description: 令牌无效或事件不存在
+
   /api/status:
     get:
       tags: [Operations]
@@ -617,14 +661,12 @@ components:
     Status:
       type: object
       additionalProperties: false
-      required: [total_subscriptions, wolfx, fanstudio, huania, durable, ready_queues]
+      required: [total_subscriptions, wolfx, huania, durable, ready_queues]
       properties:
         total_subscriptions:
           type: integer
           minimum: 0
         wolfx:
-          $ref: "#/components/schemas/ChannelStatus"
-        fanstudio:
           $ref: "#/components/schemas/ChannelStatus"
         huania:
           $ref: "#/components/schemas/ChannelStatus"

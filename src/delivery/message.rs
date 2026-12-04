@@ -1,4 +1,4 @@
-use crate::models::{DisasterCategory, DisasterEvent, MonitoringTarget};
+use crate::models::{DisasterCategory, DisasterEvent, MagnitudeCorrection, MonitoringTarget};
 use serde::{Deserialize, Serialize};
 
 const MAX_INLINE_REGIONS: usize = 20;
@@ -25,13 +25,14 @@ pub(crate) fn format_disaster_alert(
     target: &MonitoringTarget,
     timing: Option<&AlertTiming>,
     now_ms: i64,
+    correction: Option<MagnitudeCorrection>,
 ) -> DisasterAlertContent {
     match event.category {
         DisasterCategory::EarthquakeWarning => {
-            format_earthquake(event, target, timing, now_ms, true)
+            format_earthquake(event, target, timing, now_ms, true, correction)
         }
         DisasterCategory::EarthquakeReport => {
-            format_earthquake(event, target, timing, now_ms, false)
+            format_earthquake(event, target, timing, now_ms, false, correction)
         }
         DisasterCategory::WeatherWarning => format_weather(event, target),
         DisasterCategory::Tsunami => format_tsunami(event, target),
@@ -54,20 +55,33 @@ fn format_earthquake(
     timing: Option<&AlertTiming>,
     now_ms: i64,
     warning: bool,
+    correction: Option<MagnitudeCorrection>,
 ) -> DisasterAlertContent {
     let base_title = if warning {
         "地震播报"
     } else {
         "地震速报"
     };
-    let title = stateful_title(base_title, event, timing, now_ms);
+    let title = if correction.is_some() {
+        format!(
+            "震级修正 · {}",
+            stateful_title(base_title, event, timing, now_ms)
+        )
+    } else {
+        stateful_title(base_title, event, timing, now_ms)
+    };
     let target_name = target_name(target);
     let place = earthquake_place(event);
     let mut subtitle = Vec::new();
     if !place.is_empty() {
         subtitle.push(place.clone());
     }
-    if let Some(magnitude) = event.magnitude {
+    if let Some(correction) = correction {
+        subtitle.push(format!(
+            "M{:.1}→M{:.1}",
+            correction.previous, correction.current
+        ));
+    } else if let Some(magnitude) = event.magnitude {
         subtitle.push(format!("M{magnitude:.1}"));
     }
     if let Some(timing) = timing {
@@ -105,6 +119,12 @@ fn format_earthquake(
     if !earthquake.is_empty() {
         lines.push(format!("地震参数：{}", earthquake.join(" · ")));
     }
+    if let Some(correction) = correction {
+        lines.push(format!(
+            "震级修正：由 M{:.1} 修正为 M{:.1}",
+            correction.previous, correction.current
+        ));
+    }
     append_regions(event, "可能影响", &mut lines);
     append_time(event, "发生时间", &mut lines);
     lines.push("安全提示：请保持冷静，远离玻璃、悬挂物和不稳固家具。".to_string());
@@ -120,12 +140,11 @@ fn format_weather(event: &DisasterEvent, target: &MonitoringTarget) -> DisasterA
     let title = stateful_title("气象预警", event, None, 0);
     let target_name = target_name(target);
     let event_title = clean_inline(&event.title);
-    let mut subtitle = vec![
+    let mut subtitle = vec![if event_title.is_empty() {
+        "气象部门发布预警".to_string()
+    } else {
         event_title
-            .is_empty()
-            .then_some("气象部门发布预警".to_string())
-            .unwrap_or(event_title),
-    ];
+    }];
     subtitle.push(format!("监测点 {target_name}"));
     append_report_state(event, &mut subtitle);
 
@@ -146,12 +165,11 @@ fn format_tsunami(event: &DisasterEvent, target: &MonitoringTarget) -> DisasterA
     let title = stateful_title("海啸预警", event, None, 0);
     let target_name = target_name(target);
     let event_title = clean_inline(&event.title);
-    let mut subtitle = vec![
+    let mut subtitle = vec![if event_title.is_empty() {
+        "海啸风险信息".to_string()
+    } else {
         event_title
-            .is_empty()
-            .then_some("海啸风险信息".to_string())
-            .unwrap_or(event_title),
-    ];
+    }];
     subtitle.push(format!("监测点 {target_name}"));
     append_report_state(event, &mut subtitle);
 
@@ -182,12 +200,11 @@ fn format_typhoon(event: &DisasterEvent, target: &MonitoringTarget) -> DisasterA
     let title = stateful_title("台风动态", event, None, 0);
     let target_name = target_name(target);
     let event_title = clean_inline(&event.title);
-    let mut subtitle = vec![
+    let mut subtitle = vec![if event_title.is_empty() {
+        "台风最新动态".to_string()
+    } else {
         event_title
-            .is_empty()
-            .then_some("台风最新动态".to_string())
-            .unwrap_or(event_title),
-    ];
+    }];
     subtitle.push(format!("监测点 {target_name}"));
     append_report_state(event, &mut subtitle);
 
@@ -380,6 +397,7 @@ mod tests {
             &target(),
             Some(&timing()),
             101_000,
+            None,
         );
 
         assert_eq!(content.title, "地震播报 11秒后到达");
@@ -396,6 +414,7 @@ mod tests {
             &target(),
             Some(&timing()),
             112_000,
+            None,
         );
 
         assert_eq!(content.title, "地震速报 震波已到达");
@@ -411,7 +430,7 @@ mod tests {
             (DisasterCategory::Typhoon, "台风动态", "七级风圈"),
         ];
         for (category, title, body_fragment) in cases {
-            let content = format_disaster_alert(&event(category), &target(), None, 0);
+            let content = format_disaster_alert(&event(category), &target(), None, 0, None);
             assert_eq!(content.title, title);
             assert!(content.body.contains(body_fragment));
             assert_no_internal_fields(&content);
@@ -419,10 +438,31 @@ mod tests {
     }
 
     #[test]
+    fn magnitude_correction_is_called_out_in_title_and_body() {
+        let correction = MagnitudeCorrection {
+            previous: 4.5,
+            current: 5.2,
+        };
+        let mut revised = event(DisasterCategory::EarthquakeWarning);
+        revised.magnitude = Some(5.2);
+        let content = format_disaster_alert(
+            &revised,
+            &target(),
+            Some(&timing()),
+            101_000,
+            Some(correction),
+        );
+
+        assert!(content.title.starts_with("震级修正 · "));
+        assert!(content.subtitle.contains("M4.5→M5.2"));
+        assert!(content.body.contains("震级修正：由 M4.5 修正为 M5.2"));
+    }
+
+    #[test]
     fn cancellation_replaces_countdown_wording() {
         let mut cancelled = event(DisasterCategory::EarthquakeWarning);
         cancelled.cancel = true;
-        let content = format_disaster_alert(&cancelled, &target(), Some(&timing()), 101_000);
+        let content = format_disaster_alert(&cancelled, &target(), Some(&timing()), 101_000, None);
 
         assert_eq!(content.title, "地震播报已解除");
         assert!(content.subtitle.contains("解除/取消"));

@@ -92,7 +92,8 @@ struct EarthquakeCountdown {
 }
 
 enum CountdownCommand {
-    Schedule(EarthquakeCountdown),
+    // Boxed so the channel send buffer does not carry the whole countdown state.
+    Schedule(Box<EarthquakeCountdown>),
     Cancel(CountdownKey),
 }
 
@@ -135,6 +136,7 @@ impl EventRuntime {
                         ignore_training: config.ignore_training,
                         ignore_cancel: config.ignore_cancel,
                         stale_origin_seconds: config.stale_origin_seconds,
+                        magnitude_correction_min_delta: config.magnitude_correction_min_delta,
                     },
                 ),
                 matcher: Arc::new(MatchEngine::new(match_threads)?),
@@ -178,13 +180,28 @@ impl EventRuntime {
         notifier: BarkNotifier,
         notification_links: NotificationLinkService,
     ) -> Result<Self> {
+        Self::for_test_with_policy(
+            storage,
+            notifier,
+            notification_links,
+            EventPolicy::default(),
+        )
+    }
+
+    #[cfg(any(test, feature = "benchmarks"))]
+    pub(crate) fn for_test_with_policy(
+        storage: Storage,
+        notifier: BarkNotifier,
+        notification_links: NotificationLinkService,
+        policy: EventPolicy,
+    ) -> Result<Self> {
         let storage = storage.inner();
         let runtime_status = RuntimeStatus::default();
         let (countdown_commands, countdown_receiver) = mpsc::channel(COUNTDOWN_COMMAND_CAPACITY);
         let (countdown_shutdown, _countdown_shutdown_receiver) = watch::channel(false);
         Ok(Self {
             inner: Arc::new(RuntimeInner {
-                coordinator: EventCoordinator::with_policy(storage.clone(), EventPolicy::default()),
+                coordinator: EventCoordinator::with_policy(storage.clone(), policy),
                 matcher: Arc::new(MatchEngine::new(1)?),
                 storage,
                 notifier,
@@ -230,16 +247,6 @@ impl EventRuntime {
 
     pub(crate) async fn submit_nonblocking(&self, event: DisasterEvent) -> bool {
         self.submit_provider_batch_inner(event.channel, vec![event], None)
-            .await
-    }
-
-    pub(crate) async fn submit_provider_batch(
-        &self,
-        provider: ProviderChannel,
-        events: Vec<DisasterEvent>,
-        cursor: ProviderCursor,
-    ) -> bool {
-        self.submit_provider_batch_inner(provider, events, Some(cursor))
             .await
     }
 
@@ -500,7 +507,7 @@ impl EventRuntime {
         }
     }
 
-    async fn process_match_job(&self, job: crate::events::MatchJob) -> Result<Vec<u64>> {
+    pub(crate) async fn process_match_job(&self, job: crate::events::MatchJob) -> Result<Vec<u64>> {
         let storage = self.inner.storage.clone();
         let matcher = Arc::clone(&self.inner.matcher);
         tokio::task::spawn_blocking(move || {
@@ -535,10 +542,19 @@ impl EventRuntime {
     async fn run_delivery_engine(&self) -> Result<()> {
         let mut attempts = tokio::task::JoinSet::new();
         let mut active = std::collections::HashSet::new();
+        // A batch holds at most one row per destination, but two batches may
+        // share a destination. The per-destination lock only gives mutual
+        // exclusion, so without this gate a newer report can overtake an older
+        // one and the device shows the notifications out of order.
+        let mut busy_destinations = std::collections::HashSet::<u64>::new();
         loop {
             while let Some(result) = attempts.try_join_next() {
-                let (batch_id, result) = result.context("delivery batch task failed")?;
+                let (batch_id, destinations, result) =
+                    result.context("delivery batch task failed")?;
                 active.remove(&batch_id);
+                for destination in destinations {
+                    busy_destinations.remove(&destination);
+                }
                 result?;
             }
             if attempts.len() < MAX_ACTIVE_DELIVERY_BATCHES {
@@ -550,28 +566,42 @@ impl EventRuntime {
                     .filter(|id| !active.contains(id));
                 let storage = self.inner.storage.clone();
                 let active_ids = active.clone();
+                let busy = busy_destinations.clone();
                 let batch = tokio::task::spawn_blocking(move || {
+                    let free = |batch: &DeliveryBatch| {
+                        !active_ids.contains(&batch.id)
+                            && batch
+                                .rows
+                                .iter()
+                                .all(|row| !busy.contains(&row.destination_id.0))
+                    };
                     if let Some(id) = notified_id
                         && let Some(batch) = storage.pending_delivery_batch(id)?
+                        && free(&batch)
                     {
                         return Ok(Some(batch));
                     }
                     storage
                         .pending_delivery_batches(DELIVERY_PAGE)
-                        .map(|batches| {
-                            batches
-                                .into_iter()
-                                .find(|batch| !active_ids.contains(&batch.id))
-                        })
+                        .map(|batches| batches.into_iter().find(free))
                 })
                 .await
                 .context("delivery recovery task failed")??;
                 if let Some(batch) = batch {
                     let batch_id = batch.id;
+                    let destinations = batch
+                        .rows
+                        .iter()
+                        .map(|row| row.destination_id.0)
+                        .collect::<Vec<_>>();
+                    for destination in &destinations {
+                        busy_destinations.insert(*destination);
+                    }
                     active.insert(batch_id);
                     let runtime = self.clone();
                     attempts.spawn(async move {
-                        (batch_id, runtime.process_delivery_batch(batch).await)
+                        let result = runtime.process_delivery_batch(batch).await;
+                        (batch_id, destinations, result)
                     });
                     continue;
                 }
@@ -587,8 +617,12 @@ impl EventRuntime {
             tokio::select! {
                 result = attempts.join_next(), if !attempts.is_empty() => {
                     if let Some(result) = result {
-                        let (batch_id, result) = result.context("delivery batch task failed")?;
+                        let (batch_id, destinations, result) =
+                            result.context("delivery batch task failed")?;
                         active.remove(&batch_id);
+                        for destination in destinations {
+                            busy_destinations.remove(&destination);
+                        }
                         result?;
                     }
                 }
@@ -598,7 +632,7 @@ impl EventRuntime {
         }
     }
 
-    async fn process_delivery_batch(&self, batch: DeliveryBatch) -> Result<()> {
+    pub(crate) async fn process_delivery_batch(&self, batch: DeliveryBatch) -> Result<()> {
         let storage = self.inner.storage.clone();
         let event_revision = batch.event_revision;
         let batch_id = batch.id;
@@ -898,6 +932,7 @@ impl EventRuntime {
                     };
                     match command {
                         CountdownCommand::Schedule(countdown) => {
+                            let countdown = *countdown;
                             if let Some(current) = active.remove(&countdown.key) {
                                 let _result = current.cancel.send(true);
                             }
@@ -1261,6 +1296,7 @@ impl EventRuntime {
                 event,
                 timing.as_ref(),
                 &context.url,
+                batch.correction,
             )
             .await;
         self.inner
@@ -1268,12 +1304,15 @@ impl EventRuntime {
             .channel(event.channel)
             .record_notification(result.is_ok());
         result?;
-        if event.category == DisasterCategory::EarthquakeWarning && !event.cancel {
-            if let Some(timing) = timing.filter(|timing| {
-                try_now_millis()
+        let countdown_timing = timing.filter(|timing| {
+            event.category == DisasterCategory::EarthquakeWarning
+                && !event.cancel
+                && try_now_millis()
                     .is_ok_and(|now_ms| remaining_seconds(timing.s_arrival_at_ms, now_ms) > 0)
-            }) {
-                self.queue_countdown_command(CountdownCommand::Schedule(EarthquakeCountdown {
+        });
+        if let Some(timing) = countdown_timing {
+            self.queue_countdown_command(CountdownCommand::Schedule(Box::new(
+                EarthquakeCountdown {
                     key: countdown_key,
                     subscription_id: row.subscription_id,
                     generation: row.generation,
@@ -1281,9 +1320,9 @@ impl EventRuntime {
                     event: Arc::clone(event),
                     timing,
                     detail_url: context.url,
-                }))
-                .await;
-            }
+                },
+            )))
+            .await;
         }
         Ok(Some(DeliverySuccess {
             row_index,
@@ -1453,6 +1492,7 @@ fn build_delivery_batches(
                     category,
                     shard,
                     created_at_ms,
+                    correction: job.correction,
                     rows: rows[start..end].to_vec(),
                 };
                 if batch.encoded_len()? <= crate::delivery::MAX_DELIVERY_BATCH_BYTES {
@@ -1558,10 +1598,10 @@ mod tests {
         invalid.event_id.clear();
 
         let accepted = runtime
-            .submit_provider_batch(
-                ProviderChannel::FanStudio,
+            .submit_provider_snapshot_batch(
+                ProviderChannel::Wolfx,
                 vec![valid, invalid],
-                ProviderCursor::new("cenc", "cursor-1")?,
+                Some(ProviderCursor::new("cenc", "cursor-1")?),
             )
             .await;
 
@@ -1569,7 +1609,7 @@ mod tests {
         anyhow::ensure!(storage.inner().pending_inbox(1)?.is_empty());
         anyhow::ensure!(
             runtime
-                .provider_cursors(ProviderChannel::FanStudio, vec!["cenc".to_string()])
+                .provider_cursors(ProviderChannel::Wolfx, vec!["cenc".to_string()])
                 .await?
                 .is_empty()
         );
@@ -1609,6 +1649,7 @@ mod tests {
             incident_id: IncidentId::derive("batch-test"),
             event_revision: 1,
             created_at_ms: 1,
+            correction: None,
         };
         let mut rows = (0..2_000_u64)
             .rev()
@@ -1765,7 +1806,10 @@ mod tests {
         anyhow::ensure!(state.slow_calls.load(Ordering::SeqCst) == 1);
         anyhow::ensure!(subtitles_rx.try_recv().is_err());
 
-        state.slow_release.notify_waiters();
+        // `notify_waiters` drops the wake-up when the slow handler has not
+        // reached `notified().await` yet; `notify_one` stores a permit instead,
+        // which removes the lost-wakeup flake in this test.
+        state.slow_release.notify_one();
         tokio::time::timeout(Duration::from_secs(2), delivery)
             .await
             .context("delivery engine did not stop")?
@@ -1777,6 +1821,174 @@ mod tests {
         anyhow::ensure!(second_subtitle.starts_with("slow-second · M5.0"));
         server.abort();
         Ok(())
+    }
+
+    /// End-to-end: a revised magnitude must reach Bark as its own notice,
+    /// through storage, the coordinator, the matcher and the notifier.
+    #[tokio::test]
+    async fn magnitude_correction_reaches_bark_as_a_correction_notice() -> Result<()> {
+        #[derive(Clone)]
+        struct Capture(tokio::sync::mpsc::UnboundedSender<serde_json::Value>);
+
+        async fn push(
+            axum::extract::State(capture): axum::extract::State<Capture>,
+            axum::Json(payload): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            let _sent = capture.0.send(payload);
+            axum::Json(serde_json::json!({ "code": 200 }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (payload_tx, mut payload_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new()
+            .route("/push", axum::routing::post(push))
+            .with_state(Capture(payload_tx));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let directory = tempfile::tempdir()?;
+        let storage = Storage::open(directory.path())?;
+        let base_url = format!("http://{address}");
+        storage
+            .subscription_manager()
+            .upsert_subscription(warning_subscription(&base_url))?;
+        let notifier = BarkNotifier::new(
+            vec![base_url],
+            2,
+            2,
+            crate::delivery::BarkPushConfig::new(None, 10, "test".to_string(), false),
+        )?;
+        let links = NotificationLinkService::for_test(&storage);
+        let runtime = EventRuntime::for_test_with_policy(
+            storage.clone(),
+            notifier,
+            links,
+            EventPolicy {
+                push_updates: false,
+                magnitude_correction_min_delta: 0.3,
+                ..EventPolicy::default()
+            },
+        )?;
+
+        let first =
+            deliver_warning_event(&runtime, &storage, warning_event(1, 4.5), &mut payload_rx)
+                .await?;
+        anyhow::ensure!(
+            first["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("地震播报")),
+            "unexpected first title: {first}"
+        );
+        anyhow::ensure!(
+            first["subtitle"]
+                .as_str()
+                .is_some_and(|subtitle| subtitle.contains("M4.5")),
+            "unexpected first subtitle: {first}"
+        );
+
+        let correction =
+            deliver_warning_event(&runtime, &storage, warning_event(2, 5.2), &mut payload_rx)
+                .await?;
+        let title = correction["title"].as_str().context("missing title")?;
+        anyhow::ensure!(
+            title.starts_with("震级修正 · "),
+            "unexpected title: {title}"
+        );
+        let subtitle = correction["subtitle"]
+            .as_str()
+            .context("missing subtitle")?;
+        anyhow::ensure!(
+            subtitle.contains("M4.5→M5.2"),
+            "unexpected subtitle: {subtitle}"
+        );
+        anyhow::ensure!(
+            correction["body"]
+                .as_str()
+                .is_some_and(|body| body.contains("震级修正") && body.contains("M5.2")),
+            "unexpected body: {correction}"
+        );
+
+        server.abort();
+        // Await the aborted task so the server is fully dropped before the test
+        // runtime shuts down; a detached task can otherwise delay teardown.
+        let _aborted = server.await;
+        Ok(())
+    }
+
+    async fn deliver_warning_event(
+        runtime: &EventRuntime,
+        storage: &Storage,
+        event: DisasterEvent,
+        payloads: &mut tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        storage
+            .inner()
+            .ingest_with_cursor(event.channel, vec![event], None)?;
+        let job = runtime
+            .inner
+            .coordinator
+            .process_next()?
+            .context("missing MatchJob")?;
+        for batch_id in runtime.process_match_job(job).await? {
+            let batch = storage
+                .inner()
+                .pending_delivery_batch(batch_id)?
+                .context("missing DeliveryBatch")?;
+            runtime.process_delivery_batch(batch).await?;
+        }
+        tokio::time::timeout(Duration::from_secs(2), payloads.recv())
+            .await
+            .context("Bark request did not arrive")?
+            .context("Bark payload channel closed")
+    }
+
+    fn warning_event(report_num: u32, magnitude: f64) -> DisasterEvent {
+        DisasterEvent {
+            category: DisasterCategory::EarthquakeWarning,
+            channel: ProviderChannel::Wolfx,
+            source: "wolfx.cenc_eew".to_string(),
+            event_id: "correction-e2e".to_string(),
+            revision: report_num.to_string(),
+            report_num,
+            title: "地震预警 四川泸定".to_string(),
+            description: String::new(),
+            latitude: Some(35.0),
+            longitude: Some(105.0),
+            magnitude: Some(magnitude),
+            depth_km: Some(10.0),
+            affected_regions: vec!["四川省".to_string()],
+            radius_km: None,
+            level: 2,
+            occurred_at: "2026-07-13T00:00:00Z".to_string(),
+            final_report: false,
+            cancel: false,
+            training: false,
+        }
+    }
+
+    fn warning_subscription(base_url: &str) -> Subscription {
+        Subscription::new(
+            NotificationDestination::Bark {
+                base_url: base_url.to_string(),
+                device_key: "e2edevice".to_string(),
+            },
+            vec![MonitoringTarget {
+                label: "target".to_string(),
+                point: GeoPoint {
+                    latitude: 35.0,
+                    longitude: 105.0,
+                },
+                region: Default::default(),
+            }],
+            vec![AlertRule::EarthquakeWarning {
+                sources: crate::models::SourceSelection::All,
+                estimated_intensity_bands: vec![crate::models::IntensityBand {
+                    min: 0,
+                    max: 7,
+                    interruption_level: InterruptionLevel::Passive,
+                }],
+            }],
+        )
     }
 
     fn test_subscription(base_url: &str, device_key: &str) -> Subscription {
@@ -1810,8 +2022,8 @@ mod tests {
     fn test_delivery_event(report_num: u32, title: &str) -> DisasterEvent {
         DisasterEvent {
             category: DisasterCategory::EarthquakeReport,
-            channel: ProviderChannel::FanStudio,
-            source: "fanstudio.cenc".to_string(),
+            channel: ProviderChannel::Wolfx,
+            source: "internal.report".to_string(),
             event_id: "delivery-engine-order".to_string(),
             revision: report_num.to_string(),
             report_num,
@@ -1845,6 +2057,7 @@ mod tests {
             category: DisasterCategory::EarthquakeReport,
             shard: delivery_shard(destination_id.0),
             created_at_ms: job.created_at_ms,
+            correction: None,
             rows: vec![DeliveryRow {
                 destination_id,
                 subscription_id,

@@ -16,7 +16,7 @@ pub(crate) use context::{
 };
 pub(crate) use message::{AlertTiming, remaining_seconds};
 
-use crate::models::{DisasterCategory, IncidentId, InterruptionLevel};
+use crate::models::{DisasterCategory, IncidentId, InterruptionLevel, MagnitudeCorrection};
 use crate::subscriptions::{DestinationNumericId, SubscriptionId};
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +31,8 @@ pub(crate) struct DeliveryBatch {
     pub(crate) category: DisasterCategory,
     pub(crate) shard: u16,
     pub(crate) created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) correction: Option<MagnitudeCorrection>,
     pub(crate) rows: Vec<DeliveryRow>,
 }
 

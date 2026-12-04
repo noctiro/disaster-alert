@@ -357,16 +357,21 @@ mod tests {
     }
 
     #[test]
-    fn interprets_fanstudio_jma_time_as_jst() {
-        let fanstudio = event(
+    fn interprets_wolfx_jma_naive_time_as_jst() {
+        let mut jst = event(
             DisasterCategory::EarthquakeWarning,
-            "fanstudio.jma",
-            "fan-1",
+            "wolfx.jma_eew",
+            "jma-1",
         );
-        let mut wolfx = fanstudio.clone();
-        wolfx.channel = ProviderChannel::Wolfx;
-        wolfx.source = "wolfx.jma_eew".to_string();
-        assert_eq!(parse_event_epoch(&wolfx), parse_event_epoch(&fanstudio));
+        jst.occurred_at = "2026-07-10T04:34:56".to_string();
+        let mut utc = jst.clone();
+        utc.source = "future.explicit-timezone".to_string();
+        utc.occurred_at = "2026-07-10T04:34:56Z".to_string();
+        // 04:34:56 JST is 19:34:56 UTC on the previous day.
+        assert_eq!(
+            parse_event_epoch(&jst),
+            parse_event_epoch(&utc).map(|epoch| epoch - 9 * 3_600)
+        );
     }
 
     #[test]
@@ -391,24 +396,11 @@ mod tests {
     }
 
     #[test]
-    fn interprets_fanstudio_weather_alarm_naive_time_as_utc_plus_eight() {
-        let weather = event(
-            DisasterCategory::WeatherWarning,
-            "fanstudio.weatheralarm",
-            "weather-1",
-        );
-        let mut utc = weather.clone();
-        utc.source = "future.explicit-timezone".to_string();
-        utc.occurred_at = "2026-07-10T04:34:56Z".to_string();
-        assert_eq!(parse_event_epoch(&weather), parse_event_epoch(&utc));
-    }
-
-    #[test]
     fn rejects_ambiguous_leap_second_values() {
         let mut value = event(
             DisasterCategory::EarthquakeWarning,
-            "fanstudio.jma",
-            "fan-1",
+            "wolfx.jma_eew",
+            "jma-1",
         );
         value.occurred_at = "2026-07-10 23:59:60".to_string();
         assert_eq!(parse_event_epoch(&value), None);
@@ -418,8 +410,8 @@ mod tests {
     fn rejects_malformed_fractional_seconds() {
         let mut value = event(
             DisasterCategory::EarthquakeWarning,
-            "fanstudio.jma",
-            "fan-1",
+            "wolfx.jma_eew",
+            "jma-1",
         );
         value.occurred_at = "2026-07-10 12:34:56.".to_string();
         assert_eq!(parse_event_epoch(&value), None);
@@ -440,8 +432,8 @@ mod tests {
     fn global_or_unknown_sources_require_an_explicit_timezone() {
         let mut value = event(
             DisasterCategory::EarthquakeReport,
-            "fanstudio.usgs",
-            "usgs-1",
+            "retired.global-source",
+            "global-1",
         );
         assert_eq!(parse_event_epoch(&value), None);
         value.occurred_at = "2026-07-10T12:34:56Z".to_string();

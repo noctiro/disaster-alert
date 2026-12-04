@@ -496,7 +496,7 @@ impl HuaniaCursor {
             bail!("invalid Huania cursor event count");
         }
         let mut events = Vec::with_capacity(count);
-        for entry in bytes[2..].chunks_exact(37) {
+        for entry in bytes[2..].as_chunks::<37>().0 {
             let event = HuaniaEventCursor {
                 event_id: i64::from_be_bytes(entry[..8].try_into().unwrap_or([0; 8])),
                 start_at: i64::from_be_bytes(entry[8..16].try_into().unwrap_or([0; 8])),

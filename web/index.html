@@ -332,6 +332,8 @@
         linear-gradient(currentColor, currentColor) right bottom / 7px 2px no-repeat,
         linear-gradient(currentColor, currentColor) right bottom / 2px 7px no-repeat;
     }
+    .map-attribution { position: absolute; right: 8px; bottom: 6px; z-index: 500; padding: 2px 6px; border-radius: 4px; background: color-mix(in srgb, var(--panel) 82%, transparent); color: var(--muted); font-size: 10px; }
+    .map-attribution a { color: inherit; }
     .map-tool-icon.fit::after { content: ""; position: absolute; inset: 7px; border-radius: 50%; background: currentColor; }
     #map.map-unavailable { display: grid; place-items: center; }
     #map.map-unavailable::after {
@@ -755,6 +757,7 @@
     .rule-section { display: grid; gap: 10px; }
     .source-overview + .rule-section { padding-top: 13px; border-top: 1px solid color-mix(in srgb, var(--line) 68%, transparent); }
     .source-overview { display: grid; gap: 10px; }
+    .source-empty { margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--soft); color: var(--muted); font-size: 12px; line-height: 1.6; }
     .source-section { display: grid; gap: 8px; }
     .source-section + .source-section { padding-top: 12px; border-top: 1px solid color-mix(in srgb, var(--line) 68%, transparent); }
     .source-section-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
@@ -868,12 +871,6 @@
                 <span id="status-wolfx-meta" class="status-source-meta">尚未获取数据</span>
               </div>
               <div class="status-source">
-                <span id="status-fanstudio-dot" class="dot"></span>
-                <span class="status-source-name">FAN Studio</span>
-                <span id="status-fanstudio-state" class="status-source-state">未知</span>
-                <span id="status-fanstudio-meta" class="status-source-meta">尚未获取数据</span>
-              </div>
-              <div class="status-source">
                 <span id="status-huania-dot" class="dot"></span>
                 <span class="status-source-name">Huania</span>
                 <span id="status-huania-state" class="status-source-state">未知</span>
@@ -920,8 +917,9 @@
                 <span id="location-count">0 / 3</span>
               </div>
               <div class="map-shell">
-                <div id="map"></div>
+                <div id="map" data-tianditu-key="__TIANDITU_KEY__"></div>
                 <div id="map-mode" class="map-mode">点击地图添加监测地点</div>
+                <div class="map-attribution">地图数据 © <a href="https://www.tianditu.gov.cn/" target="_blank" rel="noreferrer">天地图</a></div>
               </div>
               <div class="map-actions">
                 <button type="button" id="start-add-location">手动输入坐标</button>
@@ -989,7 +987,7 @@
       </form>
     </section>
     <footer>
-      <p>数据来源：<a href="https://ws-api.wolfx.jp">Wolfx.jp</a> · <a href="https://api.fanstudio.tech/doc/ws-api/#home">FAN Studio</a> · <a href="https://mobile-new.chinaeew.cn/v1/">Huania</a>　开源项目：<a href="https://github.com/noctiro/disaster-alert">GitHub · noctiro/disaster-alert</a></p>
+      <p>数据来源：<a href="https://ws-api.wolfx.jp">Wolfx.jp</a> · <a href="https://mobile-new.chinaeew.cn/v1/">Huania</a>　开源项目：<a href="https://github.com/noctiro/disaster-alert">GitHub · noctiro/disaster-alert</a></p>
       <p>本服务仅用于灾害信息转发与个人提醒，数据可能延迟、缺失或误报，不构成官方预警或安全决策依据。请以所在地政府、应急管理部门及权威机构发布的信息为准，并遵从现场指引。</p>
     </footer>
   </main>
@@ -1041,9 +1039,6 @@
     const statusWolfxDot = document.querySelector("#status-wolfx-dot");
     const statusWolfxState = document.querySelector("#status-wolfx-state");
     const statusWolfxMeta = document.querySelector("#status-wolfx-meta");
-    const statusFanstudioDot = document.querySelector("#status-fanstudio-dot");
-    const statusFanstudioState = document.querySelector("#status-fanstudio-state");
-    const statusFanstudioMeta = document.querySelector("#status-fanstudio-meta");
     const statusHuaniaDot = document.querySelector("#status-huania-dot");
     const statusHuaniaState = document.querySelector("#status-huania-state");
     const statusHuaniaMeta = document.querySelector("#status-huania-meta");
@@ -1090,12 +1085,17 @@
     let initializationGeneration = 0;
 
     const mapElement = document.querySelector("#map");
-    const map = window.L
+    const mapKey = mapElement.dataset.tiandituKey || "";
+    const map = window.L && mapKey
       ? L.map(mapElement, { zoomControl: true, attributionControl: false }).setView([35, 105], 4)
       : null;
     if (map) {
       map.zoomControl.setPosition("topright");
-      L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", { maxZoom: 19 }).addTo(map);
+      const tileUrl = (layer) =>
+        `https://t{s}.tianditu.gov.cn/${layer}_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=${layer}&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk=${encodeURIComponent(mapKey)}`;
+      const tileOptions = { subdomains: ["0", "1", "2", "3", "4", "5", "6", "7"], maxZoom: 18 };
+      L.tileLayer(tileUrl("vec"), tileOptions).addTo(map);
+      L.tileLayer(tileUrl("cva"), tileOptions).addTo(map);
       const MapTools = L.Control.extend({
         options: { position: "topright" },
         onAdd() {
@@ -1799,8 +1799,9 @@
 
     function renderDisasterGroups() {
       disasterGroupsEl.innerHTML = optionCategories.map((category) => {
-        const disabled = !alertEntry(category.id)?.enabled;
         const sourceCount = category.source_groups.reduce((total, group) => total + group.sources.length, 0);
+        const unavailable = sourceCount === 0;
+        const disabled = unavailable || !alertEntry(category.id)?.enabled;
         const enabledCount = category.source_groups.reduce((total, group) => total + group.sources.filter((source) => sourceEnabled(category.id, source.id)).length, 0);
         const expanded = expandedDisasterCategories.has(category.id);
         const filters = thresholdFields(category.id, disabled);
@@ -1814,15 +1815,16 @@
               <span class="category-chevron">›</span>
               <span class="category-copy">
                 <span class="category-title">${escapeHtml(category.label)}</span>
-                <span class="category-meta">${disabled ? "已关闭" : `${escapeHtml(sourceSummary)}${ruleSummary ? ` · ${escapeHtml(ruleSummary)}` : ""}`}</span>
+                <span class="category-meta">${unavailable ? "暂无可用数据源" : disabled ? "已关闭" : `${escapeHtml(sourceSummary)}${ruleSummary ? ` · ${escapeHtml(ruleSummary)}` : ""}`}</span>
               </span>
             </button>
             <label class="switch" aria-label="${escapeHtml(disabled ? `启用${category.label}` : `停用${category.label}`)}">
-              <input class="category-toggle" data-category="${escapeHtml(category.id)}" type="checkbox" ${disabled ? "" : "checked"}>
+              <input class="category-toggle" data-category="${escapeHtml(category.id)}" type="checkbox" ${disabled ? "" : "checked"} ${unavailable ? "disabled" : ""}>
               <span class="switch-track"></span>
             </label>
           </div>
           <div class="disaster-detail" ${expanded ? "" : "hidden"}>
+            ${unavailable ? `<p class="source-empty">此类灾害当前没有可用数据源，订阅保存后不会收到通知；等待新的数据源接入后会自动生效。</p>` : ""}
             <div class="source-overview">
               ${category.source_groups.map((group) => `
                 <div class="source-section" data-source-group="${escapeHtml(group.id)}">
@@ -1866,11 +1868,12 @@
         const savedEntry = savedEntries[category.id];
         const legacyRule = configuredByCategory.get(category.id) || disabledByCategory.get(category.id);
         const candidate = savedEntry?.rule || legacyRule || category.default_alert;
-        const enabled = savedEntry && typeof savedEntry.enabled === "boolean"
+        const hasSources = category.source_groups.some((group) => group.sources.length > 0);
+        const enabled = hasSources && (savedEntry && typeof savedEntry.enabled === "boolean"
           ? savedEntry.enabled
           : legacyConfigured.length || legacyDisabled.length
             ? configuredByCategory.has(category.id)
-            : true;
+            : true);
         return [category.id, { enabled, rule: sanitizeAlertRule(category, candidate) }];
       }));
       delete subscriptionDraft.legacy_alerts;
@@ -2590,7 +2593,6 @@
     function setStatusDetailsUnknown() {
       statusUpdated.textContent = "暂时无法获取";
       setStatusSource(statusWolfxDot, statusWolfxState, statusWolfxMeta, null);
-      setStatusSource(statusFanstudioDot, statusFanstudioState, statusFanstudioMeta, null);
       setStatusSource(statusHuaniaDot, statusHuaniaState, statusHuaniaMeta, null);
       statusSubscriptions.textContent = "--";
       statusPending.textContent = "--";
@@ -2623,7 +2625,7 @@
           return;
         }
 
-        const sources = [data.wolfx, data.fanstudio, data.huania];
+        const sources = [data.wolfx, data.huania];
         const connectedSources = sources
           .filter((source) => source?.connected === true).length;
         const sourceLabel = connectedSources === sources.length
@@ -2640,7 +2642,6 @@
           state,
         );
         const wolfxNotifications = setStatusSource(statusWolfxDot, statusWolfxState, statusWolfxMeta, data.wolfx);
-        const fanstudioNotifications = setStatusSource(statusFanstudioDot, statusFanstudioState, statusFanstudioMeta, data.fanstudio);
         const huaniaNotifications = setStatusSource(statusHuaniaDot, statusHuaniaState, statusHuaniaMeta, data.huania);
         const durable = data.durable && typeof data.durable === "object" ? data.durable : {};
         const readyQueues = data.ready_queues && typeof data.ready_queues === "object" ? data.ready_queues : {};
@@ -2648,8 +2649,8 @@
         statusUpdated.textContent = `更新于 ${formatStatusTime(Date.now())}`;
         statusSubscriptions.textContent = formatStatusCount(data.total_subscriptions);
         statusPending.textContent = formatStatusCount(pending);
-        statusDelivered.textContent = formatStatusCount(wolfxNotifications.delivered + fanstudioNotifications.delivered + huaniaNotifications.delivered);
-        statusFailed.textContent = formatStatusCount(wolfxNotifications.failed + fanstudioNotifications.failed + huaniaNotifications.failed);
+        statusDelivered.textContent = formatStatusCount(wolfxNotifications.delivered + huaniaNotifications.delivered);
+        statusFailed.textContent = formatStatusCount(wolfxNotifications.failed + huaniaNotifications.failed);
         statusBacklog.textContent = `事件 ${formatStatusCount(durable.inbox_pending)} · 匹配 ${formatStatusCount(durable.match_jobs_pending)} · 投递 ${formatStatusCount(durable.delivery_batches_pending)} · 重试 ${formatStatusCount(durable.retries_pending)} · 订阅确认 ${formatStatusCount(durable.subscription_confirmations_pending)}；内存队列 事件 ${formatStatusCount(readyQueueDepth("inbox"))} · 匹配 ${formatStatusCount(readyQueueDepth("matching"))} · 投递 ${formatStatusCount(readyQueueDepth("delivery"))}`;
       } catch {
         setServiceStatus("状态未知");

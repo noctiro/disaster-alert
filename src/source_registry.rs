@@ -11,6 +11,10 @@ pub(crate) struct SourceDefinition {
     pub(crate) group_label: &'static str,
     pub(crate) label: &'static str,
     pub(crate) default_utc_offset_seconds: Option<i64>,
+    /// Reserved sources keep a category's pipeline and rules exerciseable while
+    /// no public provider publishes it. They are never offered to subscribers
+    /// and `validate_sources` rejects them.
+    pub(crate) hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,6 +53,23 @@ macro_rules! source {
             group_label: $group_label,
             label: $label,
             default_utc_offset_seconds: $offset,
+            hidden: false,
+        }
+    };
+}
+
+macro_rules! internal_source {
+    ($id:literal, $key:literal, $channel:ident, $category:ident, $group:literal, $group_label:literal, $label:literal, $offset:expr) => {
+        SourceDefinition {
+            id: $id,
+            provider_key: $key,
+            channel: ProviderChannel::$channel,
+            category: DisasterCategory::$category,
+            group_id: $group,
+            group_label: $group_label,
+            label: $label,
+            default_utc_offset_seconds: $offset,
+            hidden: true,
         }
     };
 }
@@ -104,252 +125,52 @@ pub(crate) const SOURCES: &[SourceDefinition] = &[
         "Wolfx 重庆地震局",
         Some(8 * 3600)
     ),
-    source!(
-        "fanstudio.cea",
-        "cea",
-        FanStudio,
-        EarthquakeWarning,
-        "fanstudio-earthquake-warning",
-        "FAN Studio 地震预警",
-        "中国地震预警网",
-        Some(8 * 3600)
-    ),
-    source!(
-        "fanstudio.cea-pr",
-        "cea-pr",
-        FanStudio,
-        EarthquakeWarning,
-        "fanstudio-earthquake-warning",
-        "FAN Studio 地震预警",
-        "中国地震预警网省级网",
-        Some(8 * 3600)
-    ),
-    source!(
-        "fanstudio.cwa-eew",
-        "cwa-eew",
-        FanStudio,
-        EarthquakeWarning,
-        "fanstudio-earthquake-warning",
-        "FAN Studio 地震预警",
-        "台湾气象署预警",
-        Some(8 * 3600)
-    ),
-    source!(
-        "fanstudio.jma",
-        "jma",
-        FanStudio,
-        EarthquakeWarning,
-        "fanstudio-earthquake-warning",
-        "FAN Studio 地震预警",
-        "日本气象厅预警",
-        Some(9 * 3600)
-    ),
-    source!(
-        "fanstudio.sa",
-        "sa",
-        FanStudio,
-        EarthquakeWarning,
-        "fanstudio-earthquake-warning",
-        "FAN Studio 地震预警",
-        "ShakeAlert",
-        None
-    ),
-    source!(
-        "fanstudio.kma-eew",
-        "kma-eew",
-        FanStudio,
-        EarthquakeWarning,
-        "fanstudio-earthquake-warning",
-        "FAN Studio 地震预警",
-        "韩国气象厅预警",
-        Some(9 * 3600)
-    ),
-    source!(
-        "fanstudio.cenc",
-        "cenc",
-        FanStudio,
+    internal_source!(
+        "internal.report",
+        "report",
+        Wolfx,
         EarthquakeReport,
-        "fanstudio-earthquake-report",
+        "internal-report",
         "地震信息",
         "中国地震台网测定",
         Some(8 * 3600)
     ),
-    source!(
-        "fanstudio.ningxia",
-        "ningxia",
-        FanStudio,
+    internal_source!(
+        "internal.report-regional",
+        "report-regional",
+        Wolfx,
         EarthquakeReport,
-        "fanstudio-earthquake-report",
+        "internal-report-regional",
         "地震信息",
-        "宁夏地震局",
+        "省级地震局测定",
         Some(8 * 3600)
     ),
-    source!(
-        "fanstudio.guangxi",
-        "guangxi",
-        FanStudio,
-        EarthquakeReport,
-        "fanstudio-earthquake-report",
-        "地震信息",
-        "广西地震局",
-        Some(8 * 3600)
-    ),
-    source!(
-        "fanstudio.shanxi",
-        "shanxi",
-        FanStudio,
-        EarthquakeReport,
-        "fanstudio-earthquake-report",
-        "地震信息",
-        "山西地震局",
-        Some(8 * 3600)
-    ),
-    source!(
-        "fanstudio.beijing",
-        "beijing",
-        FanStudio,
-        EarthquakeReport,
-        "fanstudio-earthquake-report",
-        "地震信息",
-        "北京地震局",
-        Some(8 * 3600)
-    ),
-    source!(
-        "fanstudio.yunnan",
-        "yunnan",
-        FanStudio,
-        EarthquakeReport,
-        "fanstudio-earthquake-report",
-        "地震信息",
-        "云南地震局",
-        Some(8 * 3600)
-    ),
-    source!(
-        "fanstudio.cwa",
-        "cwa",
-        FanStudio,
-        EarthquakeReport,
-        "fanstudio-earthquake-report",
-        "地震信息",
-        "台湾气象署报告",
-        Some(8 * 3600)
-    ),
-    source!(
-        "fanstudio.hko",
-        "hko",
-        FanStudio,
-        EarthquakeReport,
-        "fanstudio-earthquake-report",
-        "地震信息",
-        "香港天文台",
-        Some(8 * 3600)
-    ),
-    source!(
-        "fanstudio.usgs",
-        "usgs",
-        FanStudio,
-        EarthquakeReport,
-        "fanstudio-earthquake-report",
-        "地震信息",
-        "USGS",
-        None
-    ),
-    source!(
-        "fanstudio.emsc",
-        "emsc",
-        FanStudio,
-        EarthquakeReport,
-        "fanstudio-earthquake-report",
-        "地震信息",
-        "EMSC",
-        None
-    ),
-    source!(
-        "fanstudio.bcsf",
-        "bcsf",
-        FanStudio,
-        EarthquakeReport,
-        "fanstudio-earthquake-report",
-        "地震信息",
-        "BCSF",
-        None
-    ),
-    source!(
-        "fanstudio.gfz",
-        "gfz",
-        FanStudio,
-        EarthquakeReport,
-        "fanstudio-earthquake-report",
-        "地震信息",
-        "GFZ",
-        None
-    ),
-    source!(
-        "fanstudio.usp",
-        "usp",
-        FanStudio,
-        EarthquakeReport,
-        "fanstudio-earthquake-report",
-        "地震信息",
-        "USP",
-        None
-    ),
-    source!(
-        "fanstudio.kma",
-        "kma",
-        FanStudio,
-        EarthquakeReport,
-        "fanstudio-earthquake-report",
-        "地震信息",
-        "韩国气象厅报告",
-        Some(9 * 3600)
-    ),
-    source!(
-        "fanstudio.fssn",
-        "fssn",
-        FanStudio,
-        EarthquakeReport,
-        "fanstudio-earthquake-report",
-        "地震信息",
-        "FSSN",
-        None
-    ),
-    source!(
-        "fanstudio.fssn-cmt",
-        "fssn-cmt",
-        FanStudio,
-        EarthquakeReport,
-        "fanstudio-earthquake-report",
-        "地震信息",
-        "FSSN CMT",
-        None
-    ),
-    source!(
-        "fanstudio.weatheralarm",
-        "weatheralarm",
-        FanStudio,
+    internal_source!(
+        "internal.weather",
+        "weather",
+        Wolfx,
         WeatherWarning,
-        "fanstudio-weather-warning",
+        "internal-weather",
         "气象预警",
         "中国气象局气象预警",
         Some(8 * 3600)
     ),
-    source!(
-        "fanstudio.tsunami",
+    internal_source!(
+        "internal.tsunami",
         "tsunami",
-        FanStudio,
+        Wolfx,
         Tsunami,
-        "fanstudio-tsunami",
+        "internal-tsunami",
         "海啸",
         "自然资源部海啸预警中心",
         Some(8 * 3600)
     ),
-    source!(
-        "fanstudio.typhoon",
+    internal_source!(
+        "internal.typhoon",
         "typhoon",
-        FanStudio,
+        Wolfx,
         Typhoon,
-        "fanstudio-typhoon",
+        "internal-typhoon",
         "台风",
         "中国气象局活跃台风",
         Some(8 * 3600)
@@ -384,7 +205,10 @@ pub(crate) fn category_options() -> Vec<CategoryOption> {
         .into_iter()
         .map(|category| {
             let mut source_groups = Vec::<SourceGroup>::new();
-            for source in SOURCES.iter().filter(|source| source.category == category) {
+            for source in SOURCES
+                .iter()
+                .filter(|source| !source.hidden && source.category == category)
+            {
                 if let Some(group) = source_groups
                     .iter_mut()
                     .find(|group| group.id == source.group_id)
@@ -453,25 +277,105 @@ mod tests {
                 .flat_map(|category| &category.source_groups)
                 .map(|group| group.sources.len())
                 .sum::<usize>(),
-            SOURCES.len()
+            SOURCES.iter().filter(|source| !source.hidden).count()
         );
     }
 
     #[test]
     fn source_time_contracts_are_declared_in_the_registry() {
         assert_eq!(default_utc_offset_seconds("wolfx.jma_eew"), Some(32_400));
-        assert_eq!(
-            default_utc_offset_seconds("fanstudio.weatheralarm"),
-            Some(28_800)
+        assert_eq!(default_utc_offset_seconds("wolfx.sc_eew"), Some(28_800));
+        assert_eq!(default_utc_offset_seconds("huania.earlywarning"), None);
+    }
+
+    #[test]
+    fn retired_fanstudio_sources_are_no_longer_registered() {
+        assert!(find("fanstudio.cenc").is_none());
+        assert!(
+            SOURCES
+                .iter()
+                .all(|source| source.channel != ProviderChannel::FanStudio)
         );
-        assert_eq!(default_utc_offset_seconds("fanstudio.usgs"), None);
-        assert_eq!(
-            default_utc_offset_seconds("fanstudio.tsunami"),
-            Some(28_800)
-        );
-        assert_eq!(
-            default_utc_offset_seconds("fanstudio.typhoon"),
-            Some(28_800)
-        );
+    }
+
+    /// Reserved sources keep every category matchable in tests while staying
+    /// invisible to subscribers.
+    #[test]
+    fn reserved_sources_cover_categories_without_a_public_provider() {
+        for category in [
+            DisasterCategory::EarthquakeReport,
+            DisasterCategory::WeatherWarning,
+            DisasterCategory::Tsunami,
+            DisasterCategory::Typhoon,
+        ] {
+            assert!(
+                SOURCES
+                    .iter()
+                    .any(|source| source.hidden && source.category == category),
+                "missing reserved source for {}",
+                category.as_str()
+            );
+            assert!(
+                category_options()
+                    .iter()
+                    .find(|option| option.id == category.as_str())
+                    .is_some_and(|option| option.source_groups.is_empty()),
+                "reserved sources leaked into {}",
+                category.as_str()
+            );
+        }
+    }
+
+    /// The disaster categories FAN Studio used to feed keep their option entry
+    /// so the subscription payload stays stable; only their source list is empty.
+    #[test]
+    fn categories_without_sources_keep_their_option_entry() {
+        let options = category_options();
+        assert_eq!(options.len(), DisasterCategory::ALL.len());
+        for category in &options {
+            let has_sources = !category.source_groups.is_empty();
+            assert_eq!(
+                has_sources,
+                category.id == DisasterCategory::EarthquakeWarning.as_str(),
+                "unexpected source groups for {}",
+                category.id
+            );
+        }
+    }
+}
+
+/// Stable fingerprint of the registry order and membership.
+///
+/// Compiled subscriptions store source membership as registry ordinals, so any
+/// insert, removal, or reordering invalidates every persisted `source_mask`.
+/// Persisting this fingerprint lets startup detect the drift and recompile.
+pub(crate) fn fingerprint() -> [u8; 8] {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for source in SOURCES {
+        for byte in source
+            .id
+            .bytes()
+            .chain(std::iter::once(0x1f))
+            .chain(source.channel.as_str().bytes())
+            .chain(std::iter::once(0x1e))
+        {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash.to_be_bytes()
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_tracks_registry_order_and_membership() {
+        let baseline = fingerprint();
+        assert_eq!(baseline, fingerprint());
+        assert_ne!(baseline, [0_u8; 8]);
+        // The retired provider must not be able to reappear unnoticed.
+        assert!(SOURCES.iter().all(|source| source.id != "fanstudio.cenc"));
     }
 }

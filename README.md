@@ -6,12 +6,13 @@
 
 ## 功能
 
-- 接收 Wolfx、FAN Studio 和 Huania 提供的灾害信息
+- 接收 Wolfx 与 Huania 提供的灾害信息
 - 支持地震预警、地震速报、气象预警、海啸预警和台风信息
 - 每个 Bark 订阅可以配置最多 3 个监测地点
 - 可按灾种、信息来源、预计烈度、震级、严重度和距离设置通知条件
 - 地震通知显示监测点预计烈度、距离以及 P 波和 S 波到达时间
 - 地震预警会按监测点的实际 S 波剩余时间每秒更新，直到震波到达
+- 预警期间震级被修正时，倒计时与通知随即使用新震级；修正幅度达到阈值会额外推送一条“震级修正”通知，详情页会自动刷新为最新震级
 - 不同灾种使用独立的 Bark 标题和正文排版，不显示内部渠道、事件 ID 等开发字段
 - 通知可打开详情页查看灾害信息和本次命中的订阅条件
 - 服务重启后会继续处理尚未完成的订阅确认和通知
@@ -146,6 +147,12 @@ cargo build --release --features migration --bin disaster-alert-migrate
 BARK_URL_ALLOWLIST=https://api.day.app,http://192.168.1.10:8080,https://example.com/bark
 ```
 
+### 地图
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `TIANDITU_KEY` | 空 | 天地图访问密钥；为空时页面不加载底图，仍可手动填写经纬度。瓦片为天地图矢量底图与注记（CGCS2000，与 WGS84 坐标基本一致，无需偏移换算） |
+
 ### 灾害数据
 
 | 变量 | 默认值 | 说明 |
@@ -157,6 +164,7 @@ BARK_URL_ALLOWLIST=https://api.day.app,http://192.168.1.10:8080,https://example.
 | `IGNORE_TRAINING` | `true` | 是否忽略演练信息 |
 | `IGNORE_CANCEL` | `false` | 是否忽略取消或解除信息，通常应保持 `false` |
 | `STALE_ORIGIN_SECONDS` | `600` | 忽略起震时间超过该秒数的地震预警 |
+| `MAGNITUDE_CORRECTION_MIN_DELTA` | `0.3` | 震级修正到该幅度（绝对值）时额外通知，`0` 关闭修正通知 |
 | `P_WAVE_KM_S` | `6.0` | P 波估算速度，单位 km/s |
 | `S_WAVE_KM_S` | `3.5` | S 波估算速度，单位 km/s |
 
@@ -193,9 +201,24 @@ BARK_URL_ALLOWLIST=https://api.day.app,http://192.168.1.10:8080,https://example.
 | `GET` | `/api/subscription-options` | 获取灾种、来源和默认规则 |
 | `GET` | `/api/reverse-geocode` | 根据坐标查询行政区 |
 | `GET` | `/api/status` | 获取订阅总数、数据源和后台任务状态 |
+| `GET` | `/incidents/{incident_id}/notifications/{token}/magnitude` | 用详情页令牌读取该事件的最新震级 |
 | `GET` | `/health` | 健康检查 |
 
 机器可读的接口规范见 [OpenAPI 3.1](docs/openapi.yaml)。大多数用户可以直接使用内置的网页。
+
+## 演练（仅自建实例）
+
+想确认通知链路是否正常时，可以构建演练工具，向数据库写入一条合成地震预警并投递到所有命中的订阅，
+随后再补发一条震级修正（+0.3），用来同时验证「震级修正」通知与详情页：
+
+```bash
+cargo build --release --features benchmarks --bin test-alert
+# 必须先停止服务：Fjall 只允许一个进程写同一个目录
+./target/release/test-alert
+```
+
+该工具只在 `--features benchmarks` 下编译，不会进入正式镜像。它会读取当前目录的 `.env`
+（数据库、签名私钥、详情页域名、Bark 配置），因此产生的详情页链接与线上一致。
 
 ## 开发
 
@@ -210,6 +233,6 @@ cargo test --all-targets
 ## 致谢
 
 - 数据源：[wolfx.jp](https://ws-api.wolfx.jp)
-- 数据源：[FAN Studio](https://api.fanstudio.tech/doc/ws-api/#home)
+- 地图：[天地图](https://www.tianditu.gov.cn/)
 - 数据源：[成都高新减灾研究所](http://www.365icl.com/) / [成都市美幻科技有限公司](http://www.huania.com/)
 - 推送服务：[Bark](https://github.com/Finb/Bark)

@@ -1,7 +1,11 @@
 use crate::events::MatchJob;
-use crate::models::{DisasterCategory, IncidentRecord, parse_event_epoch};
+use crate::models::{
+    DisasterCategory, DisasterEvent, IncidentRecord, MagnitudeCorrection, parse_event_epoch,
+};
 use crate::storage::{FjallStorage, InboxItem, IncidentResolutionCapacity, try_now_millis};
 use anyhow::{Context, Result};
+
+const MAGNITUDE_DELTA_EPSILON: f64 = 1e-6;
 
 #[derive(Clone)]
 pub(crate) struct EventCoordinator {
@@ -16,6 +20,9 @@ pub(crate) struct EventPolicy {
     pub(crate) ignore_training: bool,
     pub(crate) ignore_cancel: bool,
     pub(crate) stale_origin_seconds: i64,
+    /// Minimum absolute magnitude change that still notifies subscribers while
+    /// update pushes are disabled. `0.0` disables correction notices.
+    pub(crate) magnitude_correction_min_delta: f64,
 }
 
 impl Default for EventPolicy {
@@ -26,6 +33,7 @@ impl Default for EventPolicy {
             ignore_training: false,
             ignore_cancel: false,
             stale_origin_seconds: 0,
+            magnitude_correction_min_delta: 0.0,
         }
     }
 }
@@ -71,17 +79,18 @@ impl EventCoordinator {
             self.storage.complete_inbox(item.id)?;
             return Ok(None);
         }
-        if !self.should_match(current.as_ref(), &item.event, now_ms) {
+        let Some(reason) = self.match_reason(current.as_ref(), &item.event, now_ms) else {
             self.storage
                 .commit_incident_without_match(&transition.incident, &item.event, item.id)
                 .context("failed to atomically advance Incident without matching")?;
             return Ok(None);
-        }
+        };
         let job = MatchJob {
             id: self.storage.next_id("match_job")?,
             incident_id,
             event_revision: self.storage.next_id("event_revision")?,
             created_at_ms: now_ms,
+            correction: reason.correction(),
         };
         self.storage
             .commit_incident_match_job(&transition.incident, &item.event, &job, item.id)
@@ -106,35 +115,82 @@ impl EventCoordinator {
         Ok(None)
     }
 
-    fn should_match(
+    fn match_reason(
         &self,
         current: Option<&IncidentRecord>,
-        event: &crate::models::DisasterEvent,
+        event: &DisasterEvent,
         now_ms: i64,
-    ) -> bool {
+    ) -> Option<MatchReason> {
         if event.training && self.policy.ignore_training
             || event.cancel && self.policy.ignore_cancel
             || stale_origin(event, self.policy.stale_origin_seconds, now_ms)
         {
-            return false;
+            return None;
         }
-        if event.cancel || current.is_none() {
-            return true;
+        let Some(current) = current else {
+            return Some(MatchReason::New);
+        };
+        if event.cancel {
+            return Some(MatchReason::Update);
+        }
+        // A revised magnitude is worth a notification even when routine update
+        // pushes are switched off; it is the only signal an early warning gets.
+        if let Some(correction) = self.magnitude_correction(current, event) {
+            return Some(MatchReason::MagnitudeCorrection(correction));
         }
         if !self.policy.push_updates {
-            return false;
+            return None;
         }
         let previous_report = current
-            .and_then(|incident| {
-                incident.stream_watermarks.iter().find(|watermark| {
-                    watermark.category == event.category
-                        && watermark.source == event.source
-                        && watermark.event_id == event.event_id
-                })
+            .stream_watermarks
+            .iter()
+            .find(|watermark| {
+                watermark.category == event.category
+                    && watermark.source == event.source
+                    && watermark.event_id == event.event_id
             })
             .map_or(0, |watermark| watermark.report_num);
-        event.report_num.saturating_sub(previous_report) >= self.policy.update_min_report_gap.max(1)
-            || event.final_report
+        let advanced = event.report_num.saturating_sub(previous_report)
+            >= self.policy.update_min_report_gap.max(1);
+        (advanced || event.final_report).then_some(MatchReason::Update)
+    }
+
+    fn magnitude_correction(
+        &self,
+        current: &IncidentRecord,
+        event: &DisasterEvent,
+    ) -> Option<MagnitudeCorrection> {
+        if self.policy.magnitude_correction_min_delta <= 0.0
+            || event.category != DisasterCategory::EarthquakeWarning
+        {
+            return None;
+        }
+        let current_magnitude = event.magnitude?;
+        let previous = current.latest_by_source.iter().find(|previous| {
+            previous.source == event.source && previous.event_id == event.event_id
+        })?;
+        let correction = MagnitudeCorrection::new(previous.magnitude?, current_magnitude)?;
+        // 震级是一位小数，但 f64 减法会有误差：4.8 - 4.5 得到 0.2999999999999998。
+        // 不加容差时"正好修正 0.3"会被静默丢弃。
+        let reached = correction.delta() + MAGNITUDE_DELTA_EPSILON
+            >= self.policy.magnitude_correction_min_delta;
+        reached.then_some(correction)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MatchReason {
+    New,
+    Update,
+    MagnitudeCorrection(MagnitudeCorrection),
+}
+
+impl MatchReason {
+    fn correction(self) -> Option<MagnitudeCorrection> {
+        match self {
+            Self::MagnitudeCorrection(correction) => Some(correction),
+            Self::New | Self::Update => None,
+        }
     }
 }
 
@@ -203,9 +259,9 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let first_id = {
             let storage = FjallStorage::open(directory.path())?;
-            let mut first = test_event("fanstudio.cenc", "first");
-            first.channel = ProviderChannel::FanStudio;
-            storage.ingest_with_cursor(ProviderChannel::FanStudio, vec![first], None)?;
+            let mut first = test_event("internal.report", "first");
+            first.channel = ProviderChannel::Wolfx;
+            storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![first], None)?;
             let job = EventCoordinator::new(storage.clone())
                 .process_next()?
                 .context("missing first job")?;
@@ -213,13 +269,13 @@ mod tests {
             job.incident_id
         };
         let storage = FjallStorage::open(directory.path())?;
-        let mut second = test_event("fanstudio.usgs", "second");
-        second.channel = ProviderChannel::FanStudio;
+        let mut second = test_event("internal.report-regional", "second");
+        second.channel = ProviderChannel::Wolfx;
         second.latitude = Some(35.05);
         second.longitude = Some(105.05);
         second.magnitude = Some(5.4);
         second.occurred_at = "2026-07-13T00:01:00Z".to_string();
-        storage.ingest_with_cursor(ProviderChannel::FanStudio, vec![second], None)?;
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![second], None)?;
         let second_job = EventCoordinator::new(storage.clone())
             .process_next()?
             .context("missing second job")?;
@@ -233,15 +289,94 @@ mod tests {
     fn replay_consumes_inbox_without_creating_another_match_job() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let storage = FjallStorage::open(directory.path())?;
-        let event = test_event("fanstudio.cenc", "same");
-        storage.ingest_with_cursor(ProviderChannel::FanStudio, vec![event.clone()], None)?;
+        let event = test_event("internal.report", "same");
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![event.clone()], None)?;
         let coordinator = EventCoordinator::new(storage.clone());
         let first = coordinator.process_next()?.context("missing first job")?;
         commit_matched_job(&storage, &first)?;
-        storage.ingest_with_cursor(ProviderChannel::FanStudio, vec![event], None)?;
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![event], None)?;
         anyhow::ensure!(coordinator.process_next()?.is_none());
         anyhow::ensure!(storage.pending_inbox(1)?.is_empty());
         anyhow::ensure!(storage.pending_match_jobs(1)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn magnitude_correction_matches_even_when_update_pushes_are_disabled() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let storage = FjallStorage::open(directory.path())?;
+        let coordinator = EventCoordinator::with_policy(
+            storage.clone(),
+            EventPolicy {
+                push_updates: false,
+                magnitude_correction_min_delta: 0.3,
+                ..EventPolicy::default()
+            },
+        );
+        let mut first = test_event("wolfx.cenc_eew", "correction");
+        first.category = DisasterCategory::EarthquakeWarning;
+        first.magnitude = Some(4.5);
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![first], None)?;
+        let job = coordinator.process_next()?.context("missing first job")?;
+        anyhow::ensure!(job.correction.is_none());
+        commit_matched_job(&storage, &job)?;
+
+        // Below the threshold the update stays suppressed.
+        let mut minor = test_event("wolfx.cenc_eew", "correction");
+        minor.category = DisasterCategory::EarthquakeWarning;
+        minor.report_num = 2;
+        minor.revision = "2".to_string();
+        minor.magnitude = Some(4.6);
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![minor], None)?;
+        anyhow::ensure!(coordinator.process_next()?.is_none());
+
+        let mut revised = test_event("wolfx.cenc_eew", "correction");
+        revised.category = DisasterCategory::EarthquakeWarning;
+        revised.report_num = 3;
+        revised.revision = "3".to_string();
+        revised.magnitude = Some(5.2);
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![revised], None)?;
+        let correction_job = coordinator
+            .process_next()?
+            .context("missing correction job")?;
+        let correction = correction_job.correction.context("missing correction")?;
+        // The suppressed 4.6 report is still the latest known magnitude, so the
+        // correction is measured from it rather than from the notified 4.5.
+        anyhow::ensure!(correction.previous == 4.6);
+        anyhow::ensure!(correction.current == 5.2);
+        Ok(())
+    }
+
+    #[test]
+    fn correction_threshold_survives_float_subtraction() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let storage = FjallStorage::open(directory.path())?;
+        let coordinator = EventCoordinator::with_policy(
+            storage.clone(),
+            EventPolicy {
+                push_updates: false,
+                magnitude_correction_min_delta: 0.3,
+                ..EventPolicy::default()
+            },
+        );
+        let mut first = test_event("wolfx.cenc_eew", "boundary");
+        first.category = DisasterCategory::EarthquakeWarning;
+        first.magnitude = Some(4.5);
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![first], None)?;
+        let job = coordinator.process_next()?.context("missing first job")?;
+        commit_matched_job(&storage, &job)?;
+
+        // 4.8 - 4.5 == 0.2999999999999998 in f64, below the 0.3 threshold.
+        let mut revised = test_event("wolfx.cenc_eew", "boundary");
+        revised.category = DisasterCategory::EarthquakeWarning;
+        revised.report_num = 2;
+        revised.revision = "2".to_string();
+        revised.magnitude = Some(4.8);
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![revised], None)?;
+        let correction_job = coordinator
+            .process_next()?
+            .context("exact-threshold correction was dropped")?;
+        anyhow::ensure!(correction_job.correction.is_some());
         Ok(())
     }
 
@@ -257,16 +392,16 @@ mod tests {
             },
         );
         storage.ingest_with_cursor(
-            ProviderChannel::FanStudio,
-            vec![test_event("fanstudio.cenc", "same")],
+            ProviderChannel::Wolfx,
+            vec![test_event("internal.report", "same")],
             None,
         )?;
         let first = coordinator.process_next()?.context("missing first job")?;
         commit_matched_job(&storage, &first)?;
-        let mut update = test_event("fanstudio.cenc", "same");
+        let mut update = test_event("internal.report", "same");
         update.report_num = 2;
         update.revision = "2".to_string();
-        storage.ingest_with_cursor(ProviderChannel::FanStudio, vec![update], None)?;
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![update], None)?;
         anyhow::ensure!(coordinator.process_next()?.is_none());
         let incident = storage
             .incident(&first.incident_id)?
@@ -278,7 +413,8 @@ mod tests {
 
     #[test]
     fn first_policy_skipped_event_does_not_create_an_incident() -> Result<()> {
-        let cases: [(EventPolicy, fn(&mut DisasterEvent)); 3] = [
+        type PolicyCase = (EventPolicy, fn(&mut DisasterEvent));
+        let cases: [PolicyCase; 3] = [
             (
                 EventPolicy {
                     ignore_training: true,
@@ -304,10 +440,10 @@ mod tests {
         for (policy, mutate) in cases {
             let directory = tempfile::tempdir()?;
             let storage = FjallStorage::open(directory.path())?;
-            let mut event = test_event("fanstudio.cenc", "policy-skipped");
+            let mut event = test_event("internal.report", "policy-skipped");
             mutate(&mut event);
             let incident_id = crate::models::IncidentId::derive(&event.event_key());
-            storage.ingest_with_cursor(ProviderChannel::FanStudio, vec![event], None)?;
+            storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![event], None)?;
 
             let job = EventCoordinator::with_policy(storage.clone(), policy).process_next()?;
 
@@ -332,6 +468,7 @@ mod tests {
                 category: event.category,
                 shard: 0,
                 created_at_ms: job.created_at_ms,
+                correction: None,
                 rows: vec![DeliveryRow {
                     destination_id: DestinationNumericId(1),
                     subscription_id: SubscriptionId(1),
@@ -351,10 +488,10 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let storage = FjallStorage::open(directory.path())?;
         let coordinator = EventCoordinator::new(storage.clone());
-        let mut current = test_event("fanstudio.cenc", "same");
+        let mut current = test_event("internal.report", "same");
         for update in 0..=16 {
             current.title = format!("correction-{update}");
-            storage.ingest_with_cursor(ProviderChannel::FanStudio, vec![current.clone()], None)?;
+            storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![current.clone()], None)?;
             drop(coordinator.process_next()?);
         }
         anyhow::ensure!(storage.pending_inbox(1)?.is_empty());
@@ -362,7 +499,7 @@ mod tests {
 
         current.report_num = 2;
         current.revision = "2".to_string();
-        storage.ingest_with_cursor(ProviderChannel::FanStudio, vec![current], None)?;
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![current], None)?;
         anyhow::ensure!(coordinator.process_next()?.is_some());
         anyhow::ensure!(storage.pending_inbox(1)?.is_empty());
         Ok(())
@@ -371,7 +508,7 @@ mod tests {
     fn test_event(source: &str, event_id: &str) -> DisasterEvent {
         DisasterEvent {
             category: DisasterCategory::EarthquakeReport,
-            channel: ProviderChannel::FanStudio,
+            channel: ProviderChannel::Wolfx,
             source: source.to_string(),
             event_id: event_id.to_string(),
             revision: "1".to_string(),

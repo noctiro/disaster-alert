@@ -49,10 +49,14 @@ pub(crate) struct Config {
     pub(crate) p_wave_km_s: f64,
     pub(crate) s_wave_km_s: f64,
     pub(crate) stale_origin_seconds: i64,
+    /// 预警期间震级被修正到该幅度时额外通知；0 表示关闭修正通知
+    pub(crate) magnitude_correction_min_delta: f64,
     /// 并发推送的最大数量
     pub(crate) max_concurrent_notifications: usize,
     /// HTTP 连接池大小
     pub(crate) http_pool_size: usize,
+    /// 天地图访问密钥；为空时前端不加载底图，保留坐标输入
+    pub(crate) tianditu_key: Option<String>,
     pub(crate) reverse_geocoding_enabled: bool,
     pub(crate) reverse_geocoding_url: String,
 }
@@ -96,11 +100,13 @@ impl Config {
             p_wave_km_s: env_parse("P_WAVE_KM_S", 6.0)?,
             s_wave_km_s: env_parse("S_WAVE_KM_S", 3.5)?,
             stale_origin_seconds: env_parse("STALE_ORIGIN_SECONDS", 600)?,
+            magnitude_correction_min_delta: env_parse("MAGNITUDE_CORRECTION_MIN_DELTA", 0.3)?,
             max_concurrent_notifications: env_parse(
                 "MAX_CONCURRENT_NOTIFICATIONS",
                 adaptive_concurrency,
             )?,
             http_pool_size: env_parse("HTTP_POOL_SIZE", adaptive_concurrency)?,
+            tianditu_key: env_optional_token("TIANDITU_KEY")?,
             reverse_geocoding_enabled: env_bool("REVERSE_GEOCODING_ENABLED", true)?,
             reverse_geocoding_url: env_string(
                 "REVERSE_GEOCODING_URL",
@@ -132,6 +138,19 @@ impl Config {
         }
         if self.stale_origin_seconds < 0 {
             bail!("STALE_ORIGIN_SECONDS must be >= 0");
+        }
+        if self.tianditu_key.as_deref().is_some_and(|key| {
+            key.len() > 64
+                || !key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        }) {
+            bail!("TIANDITU_KEY must contain at most 64 URL-safe ASCII characters");
+        }
+        if !(self.magnitude_correction_min_delta.is_finite()
+            && (0.0..=10.0).contains(&self.magnitude_correction_min_delta))
+        {
+            bail!("MAGNITUDE_CORRECTION_MIN_DELTA must be in 0.0..=10.0");
         }
         if self.max_concurrent_notifications == 0 || self.max_concurrent_notifications > 10_000 {
             bail!("MAX_CONCURRENT_NOTIFICATIONS must be in 1..=10000");
@@ -338,6 +357,17 @@ where
             .parse::<T>()
             .with_context(|| format!("failed to parse {name}={value:?}")),
         Err(env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(error).with_context(|| format!("failed to read {name}")),
+    }
+}
+
+fn env_optional_token(name: &str) -> Result<Option<String>> {
+    match env::var(name) {
+        Ok(value) => {
+            let trimmed = value.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Err(env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(error).with_context(|| format!("failed to read {name}")),
     }
 }

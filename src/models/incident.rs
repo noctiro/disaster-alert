@@ -70,6 +70,26 @@ pub struct IncidentStreamWatermark {
     pub current_report_updates: Vec<String>,
 }
 
+/// A later report of the same event that revises the magnitude enough tobe
+/// worth telling subscribers about.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MagnitudeCorrection {
+    pub previous: f64,
+    pub current: f64,
+}
+
+impl MagnitudeCorrection {
+    pub fn new(previous: f64, current: f64) -> Option<Self> {
+        (previous.is_finite() && current.is_finite()).then_some(Self { previous, current })
+    }
+
+    #[must_use]
+    pub fn delta(self) -> f64 {
+        (self.current - self.previous).abs()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IncidentApplyOutcome {
     Applied,

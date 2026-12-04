@@ -2,17 +2,21 @@ use crate::delivery::NotificationVerifyError;
 use crate::models::IncidentId;
 use crate::routes::AppState;
 use crate::routes::detail_page::{
-    detail_error, detail_not_found, detail_response, detail_unavailable, render_incident_page,
+    detail_error, detail_not_found, detail_response, detail_unavailable, displayed_magnitude,
+    render_incident_page,
 };
 use axum::{
+    Json,
     extract::{Path, State},
     http::{HeaderValue, header},
     response::{Html, IntoResponse, Response},
 };
-use std::sync::OnceLock;
+use serde::Serialize;
+use std::sync::{Arc, OnceLock};
 
 const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/index.min.html"));
 const INSTANCE_NOTICE_MARKER: &str = "__DISASTER_ALERT_INSTANCE_NOTICE__";
+const TIANDITU_KEY_MARKER: &str = "__TIANDITU_KEY__";
 const INSTANCE_TERMS_NOTICE: &str = r#"
 <dialog id="instance-terms-dialog" class="instance-terms-dialog" aria-labelledby="instance-terms-title" aria-describedby="instance-terms-summary" open>
   <div class="instance-terms-heading">
@@ -45,25 +49,31 @@ enum DetailLoadError {
 }
 
 pub(crate) async fn index_handler(State(state): State<AppState>) -> Response {
-    index_response(state.instance_terms_accepted)
+    index_response(state.instance_terms_accepted, state.tianditu_key.as_deref())
 }
 
-fn index_response(instance_terms_accepted: bool) -> Response {
-    let mut response = Html(render_index_html(instance_terms_accepted)).into_response();
+fn index_response(instance_terms_accepted: bool, tianditu_key: Option<&str>) -> Response {
+    let mut response =
+        Html(render_index_html(instance_terms_accepted, tianditu_key)).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
-fn render_index_html(instance_terms_accepted: bool) -> &'static str {
+fn render_index_html(instance_terms_accepted: bool, tianditu_key: Option<&str>) -> &'static str {
     let (rendered, notice) = if instance_terms_accepted {
         (&ACCEPTED_INDEX_HTML, "")
     } else {
         (&UNACCEPTED_INDEX_HTML, INSTANCE_TERMS_NOTICE)
     };
+    let key = tianditu_key.unwrap_or_default();
     rendered
-        .get_or_init(|| INDEX_HTML.replace(INSTANCE_NOTICE_MARKER, notice))
+        .get_or_init(|| {
+            INDEX_HTML
+                .replace(INSTANCE_NOTICE_MARKER, notice)
+                .replace(TIANDITU_KEY_MARKER, key)
+        })
         .as_str()
 }
 
@@ -74,13 +84,94 @@ pub(crate) async fn incident_detail_handler(
     let Some(incident_id) = IncidentId::parse(&incident_id) else {
         return detail_not_found();
     };
+    let (snapshot, incident) = match load_notification(&state, &incident_id, &token).await {
+        Ok(loaded) => loaded,
+        Err(error) => return error.into_response(),
+    };
+    detail_response(render_incident_page(
+        &snapshot,
+        incident.as_deref(),
+        state.tianditu_key.as_deref(),
+    ))
+}
+
+#[derive(Serialize)]
+pub(crate) struct LiveMagnitudeResponse {
+    magnitude: Option<f64>,
+    report_num: u32,
+    final_report: bool,
+    cancel: bool,
+}
+
+/// Live magnitude for an opened detail page.
+///
+/// The signed link already authorises reading this incident's notification
+/// snapshot, so exposing the newest magnitude of the same source event adds no
+/// new read surface: it returns a single number, never positions or rules.
+pub(crate) async fn incident_magnitude_handler(
+    State(state): State<AppState>,
+    Path((incident_id, token)): Path<(String, String)>,
+) -> Response {
+    let Some(incident_id) = IncidentId::parse(&incident_id) else {
+        return detail_not_found();
+    };
+    let (snapshot, incident) = match load_notification(&state, &incident_id, &token).await {
+        Ok(loaded) => loaded,
+        Err(error) => return error.into_response(),
+    };
+    let latest = incident.as_deref().and_then(|incident| {
+        incident.latest_by_source.iter().find(|event| {
+            event.source == snapshot.event.source
+                && event.event_id == snapshot.event.source_event_id
+        })
+    });
+    let body = LiveMagnitudeResponse {
+        magnitude: displayed_magnitude(&snapshot, incident.as_deref()),
+        report_num: latest.map_or(snapshot.event.report_num, |event| event.report_num),
+        final_report: latest.map_or(snapshot.event.final_report, |event| event.final_report),
+        cancel: latest.map_or(snapshot.event.cancel, |event| event.cancel),
+    };
+    let mut response = Json(body).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+enum NotificationLoadError {
+    NotFound,
+    Unavailable,
+    Internal,
+}
+
+impl NotificationLoadError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::NotFound => detail_not_found(),
+            Self::Unavailable => detail_unavailable(),
+            Self::Internal => detail_error(),
+        }
+    }
+}
+
+async fn load_notification(
+    state: &AppState,
+    incident_id: &IncidentId,
+    token: &str,
+) -> std::result::Result<
+    (
+        crate::delivery::NotificationSnapshot,
+        Option<Arc<crate::models::IncidentRecord>>,
+    ),
+    NotificationLoadError,
+> {
     let Ok(permit) = state.detail_concurrency.clone().try_acquire_owned() else {
         tracing::warn!(
             event = "incident.detail_overloaded",
             incident_id = %incident_id.as_str(),
             "incident.detail_overloaded"
         );
-        return detail_unavailable();
+        return Err(NotificationLoadError::Unavailable);
     };
     let Ok(database_permit) = state.storage_concurrency.clone().try_acquire_owned() else {
         tracing::warn!(
@@ -88,10 +179,11 @@ pub(crate) async fn incident_detail_handler(
             incident_id = %incident_id.as_str(),
             "incident.detail_storage_overloaded"
         );
-        return detail_unavailable();
+        return Err(NotificationLoadError::Unavailable);
     };
     let links = state.notification_links.clone();
     let verify_incident_id = incident_id.clone();
+    let token = token.to_string();
     let storage = state.storage.clone();
     let loaded = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -108,8 +200,8 @@ pub(crate) async fn incident_detail_handler(
         Ok::<_, DetailLoadError>((snapshot, incident))
     })
     .await;
-    let (snapshot, incident) = match loaded {
-        Ok(Ok(loaded)) => loaded,
+    match loaded {
+        Ok(Ok(loaded)) => Ok(loaded),
         Ok(Err(DetailLoadError::InvalidLink(error))) => {
             tracing::warn!(
                 event = "incident.invalid_notification_link",
@@ -117,7 +209,7 @@ pub(crate) async fn incident_detail_handler(
                 error = %error,
                 "incident.invalid_notification_link"
             );
-            return detail_not_found();
+            Err(NotificationLoadError::NotFound)
         }
         Ok(Err(DetailLoadError::Storage(error))) => {
             tracing::error!(
@@ -126,7 +218,7 @@ pub(crate) async fn incident_detail_handler(
                 error = ?error,
                 "incident.read_failed"
             );
-            return detail_error();
+            Err(NotificationLoadError::Internal)
         }
         Err(error) => {
             tracing::error!(
@@ -135,10 +227,9 @@ pub(crate) async fn incident_detail_handler(
                 error = ?error,
                 "incident.notification_verify_task_failed"
             );
-            return detail_error();
+            Err(NotificationLoadError::Internal)
         }
-    };
-    detail_response(render_incident_page(&snapshot, incident.as_deref()))
+    }
 }
 
 #[cfg(test)]
@@ -148,14 +239,14 @@ mod tests {
 
     #[test]
     fn accepted_instance_has_no_terms_dialog() {
-        let html = render_index_html(true);
+        let html = render_index_html(true, Some("test-key"));
         assert!(!html.contains(INSTANCE_NOTICE_MARKER));
         assert!(!html.contains("id=\"instance-terms-dialog\""));
     }
 
     #[test]
     fn unaccepted_instance_has_terms_dialog() {
-        let html = render_index_html(false);
+        let html = render_index_html(false, None);
         assert!(!html.contains(INSTANCE_NOTICE_MARKER));
         assert!(html.contains("id=\"instance-terms-dialog\""));
         assert!(html.contains("aria-describedby=\"instance-terms-summary\" open"));
@@ -165,7 +256,7 @@ mod tests {
 
     #[test]
     fn index_response_is_not_cached() {
-        let response = index_response(false);
+        let response = index_response(false, Some("test-key"));
         assert_eq!(
             response
                 .headers()

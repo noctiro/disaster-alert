@@ -34,6 +34,7 @@ const INSTANCE_TERMS_REQUIRED_MESSAGE: &str = "当前实例尚未确认部署责
 pub(crate) struct AppState {
     pub(crate) instance_terms_accepted: bool,
     pub(crate) tianditu_key: Option<Arc<str>>,
+    pub(crate) index_html: Arc<str>,
     pub(crate) storage: Storage,
     subscriptions: SubscriptionManager,
     bark_notifier: BarkNotifier,
@@ -63,6 +64,7 @@ impl AppState {
         Self {
             instance_terms_accepted: false,
             tianditu_key: None,
+            index_html: Arc::from(super::web::render_index_html(false, None)),
             storage,
             subscriptions,
             bark_notifier,
@@ -84,11 +86,19 @@ impl AppState {
 
     pub(crate) fn with_instance_terms_accepted(mut self, accepted: bool) -> Self {
         self.instance_terms_accepted = accepted;
+        self.index_html = Arc::from(super::web::render_index_html(
+            self.instance_terms_accepted,
+            self.tianditu_key.as_deref(),
+        ));
         self
     }
 
     pub(crate) fn with_tianditu_key(mut self, key: Option<String>) -> Self {
         self.tianditu_key = key.map(Arc::from);
+        self.index_html = Arc::from(super::web::render_index_html(
+            self.instance_terms_accepted,
+            self.tianditu_key.as_deref(),
+        ));
         self
     }
 }

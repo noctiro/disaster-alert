@@ -14,8 +14,7 @@ use crate::models::{
 use crate::providers::ProviderCursor;
 use crate::runtime::RuntimeStatus;
 use crate::runtime::ready_queue::ReadyQueue;
-use crate::storage::Storage;
-use crate::storage::{FjallStorage, try_now_millis};
+use crate::storage::{DeliveryLedgerStatus, FjallStorage, Storage, try_now_millis};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -174,7 +173,7 @@ impl EventRuntime {
         })
     }
 
-    #[cfg(any(test, feature = "benchmarks"))]
+    #[cfg(any(test, feature = "benchmarks", feature = "drill"))]
     pub(crate) fn for_test(
         storage: Storage,
         notifier: BarkNotifier,
@@ -188,7 +187,7 @@ impl EventRuntime {
         )
     }
 
-    #[cfg(any(test, feature = "benchmarks"))]
+    #[cfg(any(test, feature = "benchmarks", feature = "drill"))]
     pub(crate) fn for_test_with_policy(
         storage: Storage,
         notifier: BarkNotifier,
@@ -521,7 +520,17 @@ impl EventRuntime {
                 let plan = MatchPlan::for_event(&event)?;
                 let blocks = storage.posting_blocks(&plan)?;
                 let subscriptions = storage.load_compiled_blocks(&blocks)?;
-                matcher.match_blocks(Arc::new(event), blocks, &subscriptions)
+                let event = Arc::new(event);
+                let mut rows = matcher.match_blocks(Arc::clone(&event), blocks, &subscriptions);
+                if job.correction.is_some() {
+                    append_prior_delivered_correction_rows(
+                        &storage,
+                        &job.incident_id,
+                        &event,
+                        &mut rows,
+                    )?;
+                }
+                rows
             };
             rows.sort_unstable_by_key(|row| {
                 (
@@ -558,32 +567,34 @@ impl EventRuntime {
                 result?;
             }
             if attempts.len() < MAX_ACTIVE_DELIVERY_BATCHES {
-                let notified_id = self
-                    .inner
-                    .delivery_ready
-                    .pop()
-                    .map(|ReadyDeliveryBatch(id)| id)
-                    .filter(|id| !active.contains(id));
+                while let Some(ReadyDeliveryBatch(_id)) = self.inner.delivery_ready.pop() {}
                 let storage = self.inner.storage.clone();
                 let active_ids = active.clone();
                 let busy = busy_destinations.clone();
                 let batch = tokio::task::spawn_blocking(move || {
-                    let free = |batch: &DeliveryBatch| {
-                        !active_ids.contains(&batch.id)
-                            && batch
-                                .rows
-                                .iter()
-                                .all(|row| !busy.contains(&row.destination_id.0))
-                    };
-                    if let Some(id) = notified_id
-                        && let Some(batch) = storage.pending_delivery_batch(id)?
-                        && free(&batch)
-                    {
-                        return Ok(Some(batch));
+                    let mut blocked = busy;
+                    let batches = storage.pending_delivery_batches(DELIVERY_PAGE)?;
+                    for batch in batches {
+                        if active_ids.contains(&batch.id) {
+                            for row in &batch.rows {
+                                blocked.insert(row.destination_id.0);
+                            }
+                            continue;
+                        }
+                        if batch
+                            .rows
+                            .iter()
+                            .all(|row| !blocked.contains(&row.destination_id.0))
+                        {
+                            return Ok::<_, anyhow::Error>(Some(batch));
+                        }
+                        // Block subsequent batches targeting any of these destinations so a newer
+                        // report cannot overtake an earlier pending batch.
+                        for row in &batch.rows {
+                            blocked.insert(row.destination_id.0);
+                        }
                     }
-                    storage
-                        .pending_delivery_batches(DELIVERY_PAGE)
-                        .map(|batches| batches.into_iter().find(free))
+                    Ok(None)
                 })
                 .await
                 .context("delivery recovery task failed")??;
@@ -983,7 +994,7 @@ impl EventRuntime {
 
     async fn run_earthquake_countdown(
         &self,
-        countdown: EarthquakeCountdown,
+        mut countdown: EarthquakeCountdown,
         mut cancel: watch::Receiver<bool>,
         mut shutdown: watch::Receiver<bool>,
     ) {
@@ -1005,13 +1016,11 @@ impl EventRuntime {
                     return;
                 }
             };
-            let seconds = remaining_seconds(countdown.timing.s_arrival_at_ms, now_ms);
-            let arrived = seconds == 0;
             let delay_ms = countdown_tick_delay_ms(countdown.timing.s_arrival_at_ms, now_ms);
             if wait_for_countdown_delay(delay_ms, &mut cancel, &mut shutdown).await {
                 return;
             }
-            if !self.countdown_subscription_is_current(&countdown).await {
+            if !self.refresh_countdown_state(&mut countdown).await {
                 return;
             }
             if self
@@ -1020,31 +1029,103 @@ impl EventRuntime {
             {
                 return;
             }
-            if arrived
-                || try_now_millis().is_ok_and(|now_ms| now_ms >= countdown.timing.s_arrival_at_ms)
-            {
+            if try_now_millis().is_ok_and(|now_ms| now_ms >= countdown.timing.s_arrival_at_ms) {
                 return;
             }
         }
     }
 
-    async fn countdown_subscription_is_current(&self, countdown: &EarthquakeCountdown) -> bool {
+    async fn refresh_countdown_state(&self, countdown: &mut EarthquakeCountdown) -> bool {
         let storage = self.inner.storage.clone();
         let subscription_id = countdown.subscription_id;
-        let current =
-            tokio::task::spawn_blocking(move || storage.stored_subscription(subscription_id)).await;
-        match current {
-            Ok(Ok(Some(record))) => record.active && record.generation == countdown.generation,
-            Ok(Ok(None)) => false,
+        let incident_id = countdown.key.incident_id.clone();
+        let current = tokio::task::spawn_blocking(move || {
+            let record = storage.stored_subscription(subscription_id)?;
+            let incident = storage.incident(&incident_id)?;
+            Ok::<_, anyhow::Error>((record, incident))
+        })
+        .await;
+        let (record, incident) = match current {
+            Ok(Ok(loaded)) => loaded,
             Ok(Err(error)) => {
                 tracing::warn!(event = "delivery.countdown_subscription_failed", error = ?error, "delivery.countdown_subscription_failed");
-                false
+                return false;
             }
             Err(error) => {
                 tracing::warn!(event = "delivery.countdown_subscription_task_failed", error = ?error, "delivery.countdown_subscription_task_failed");
-                false
+                return false;
+            }
+        };
+        let Some(record) =
+            record.filter(|record| record.active && record.generation == countdown.generation)
+        else {
+            return false;
+        };
+        if let Some(latest) = incident.as_ref().and_then(|incident| {
+            incident.latest_by_source.iter().find(|event| {
+                event.category == countdown.event.category
+                    && event.source == countdown.event.source
+                    && event.event_id == countdown.event.event_id
+            })
+        }) {
+            if latest.cancel {
+                return false;
+            }
+            let changed = latest.report_num > countdown.event.report_num
+                || latest.magnitude != countdown.event.magnitude
+                || latest.depth_km != countdown.event.depth_km
+                || latest.latitude != countdown.event.latitude
+                || latest.longitude != countdown.event.longitude;
+            if changed {
+                let target = record
+                    .subscription
+                    .targets
+                    .get(usize::from(countdown.key.target_ordinal));
+                let distance_km = latest
+                    .latitude
+                    .zip(latest.longitude)
+                    .zip(target)
+                    .and_then(|((lat, lon), target)| {
+                        crate::utils::distance::vincenty_distance(
+                            lat,
+                            lon,
+                            target.point.latitude,
+                            target.point.longitude,
+                        )
+                    })
+                    .unwrap_or(countdown.timing.distance_km);
+                let depth = latest.depth_km.unwrap_or_default().max(0.0);
+                let hypocentral_km = distance_km.mul_add(distance_km, depth * depth).sqrt();
+                let estimated_intensity =
+                    latest
+                        .magnitude
+                        .map_or(countdown.timing.estimated_intensity, |magnitude| {
+                            crate::utils::intensity::estimate_intensity(magnitude, hypocentral_km)
+                        });
+                let (p_arrival_at_ms, s_arrival_at_ms) = match parse_event_epoch(latest) {
+                    Some(seconds) => {
+                        let occurred_at_ms = seconds.saturating_mul(1_000);
+                        (
+                            arrival_at(occurred_at_ms, hypocentral_km, self.inner.p_wave_km_s),
+                            arrival_at(occurred_at_ms, hypocentral_km, self.inner.s_wave_km_s),
+                        )
+                    }
+                    None => (
+                        countdown.timing.p_arrival_at_ms,
+                        countdown.timing.s_arrival_at_ms,
+                    ),
+                };
+                countdown.event = Arc::new(latest.clone());
+                countdown.timing = AlertTiming {
+                    distance_km,
+                    hypocentral_km,
+                    estimated_intensity,
+                    p_arrival_at_ms,
+                    s_arrival_at_ms,
+                };
             }
         }
+        true
     }
 
     async fn send_countdown_tick(
@@ -1222,13 +1303,13 @@ impl EventRuntime {
         let category = batch.category;
         let destination_id = row.destination_id;
         let event_revision = batch.event_revision;
-        if tokio::task::spawn_blocking(move || {
-            storage.delivery_recorded(&incident_id, category, destination_id, event_revision)
+        let delivery_status = tokio::task::spawn_blocking(move || {
+            storage.delivery_status(&incident_id, category, destination_id, event_revision)
         })
         .await
         .map_err(|error| BarkDeliveryError::transient(anyhow::anyhow!(error)))?
-        .map_err(BarkDeliveryError::transient)?
-        {
+        .map_err(BarkDeliveryError::transient)?;
+        if matches!(delivery_status, DeliveryLedgerStatus::AlreadyDelivered) {
             return Ok(None);
         }
         let storage = self.inner.storage.clone();
@@ -1287,6 +1368,15 @@ impl EventRuntime {
             self.queue_countdown_command(CountdownCommand::Cancel(countdown_key.clone()))
                 .await;
         }
+        // Only subscribers who already received an earlier report for this
+        // incident should see "震级修正 · Mprev→Mcurr"; newly matched
+        // subscribers receive a regular initial alert.
+        let effective_correction =
+            if matches!(delivery_status, DeliveryLedgerStatus::HasPriorDelivery) {
+                batch.correction
+            } else {
+                None
+            };
         let result = self
             .inner
             .notifier
@@ -1296,7 +1386,7 @@ impl EventRuntime {
                 event,
                 timing.as_ref(),
                 &context.url,
-                batch.correction,
+                effective_correction,
             )
             .await;
         self.inner
@@ -1443,6 +1533,63 @@ fn cancellation_rows(mut rows: Vec<DeliveryRow>) -> Vec<DeliveryRow> {
         row.interruption_level = InterruptionLevel::Active;
     }
     rows
+}
+
+fn append_prior_delivered_correction_rows(
+    storage: &FjallStorage,
+    incident_id: &IncidentId,
+    event: &DisasterEvent,
+    rows: &mut Vec<DeliveryRow>,
+) -> Result<()> {
+    let mut seen: HashSet<u64> = rows.iter().map(|row| row.destination_id.0).collect();
+    let depth = event.depth_km.unwrap_or_default().max(0.0);
+    for previous in storage.delivered_rows(incident_id, event.category)? {
+        if !seen.insert(previous.destination_id.0) {
+            continue;
+        }
+        let Some(record) = storage.stored_subscription(previous.subscription_id)? else {
+            continue;
+        };
+        if !record.active || record.generation != previous.generation {
+            continue;
+        }
+        let Some(target) = record
+            .subscription
+            .targets
+            .get(usize::from(previous.target_ordinal))
+        else {
+            continue;
+        };
+        let distance_km = event
+            .latitude
+            .zip(event.longitude)
+            .and_then(|(lat, lon)| {
+                crate::utils::distance::vincenty_distance(
+                    lat,
+                    lon,
+                    target.point.latitude,
+                    target.point.longitude,
+                )
+            })
+            .unwrap_or_else(|| f64::from(previous.distance_m) / 1_000.0);
+        let hypocentral = distance_km.mul_add(distance_km, depth * depth).sqrt();
+        let estimated = event.magnitude.map_or(0.0, |magnitude| {
+            crate::utils::intensity::estimate_intensity(magnitude, hypocentral)
+        });
+        rows.push(DeliveryRow {
+            destination_id: previous.destination_id,
+            subscription_id: previous.subscription_id,
+            generation: previous.generation,
+            target_ordinal: previous.target_ordinal,
+            match_kind: previous.match_kind,
+            interruption_level: InterruptionLevel::Passive,
+            distance_m: (distance_km * 1_000.0)
+                .round()
+                .clamp(0.0, f64::from(u32::MAX)) as u32,
+            intensity_cent: (estimated * 100.0).round().clamp(0.0, f64::from(u16::MAX)) as u16,
+        });
+    }
+    Ok(())
 }
 
 fn truncate(value: &str, max_bytes: usize) -> String {
@@ -1911,6 +2058,431 @@ mod tests {
         server.abort();
         // Await the aborted task so the server is fully dropped before the test
         // runtime shuts down; a detached task can otherwise delay teardown.
+        let _aborted = server.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn downward_magnitude_correction_notifies_previously_delivered_subscriber() -> Result<()>
+    {
+        #[derive(Clone)]
+        struct Capture(tokio::sync::mpsc::UnboundedSender<serde_json::Value>);
+
+        async fn push(
+            axum::extract::State(capture): axum::extract::State<Capture>,
+            axum::Json(payload): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            let _sent = capture.0.send(payload);
+            axum::Json(serde_json::json!({ "code": 200 }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (payload_tx, mut payload_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new()
+            .route("/push", axum::routing::post(push))
+            .with_state(Capture(payload_tx));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let directory = tempfile::tempdir()?;
+        let storage = Storage::open(directory.path())?;
+        let base_url = format!("http://{address}");
+        let sub = Subscription::new(
+            NotificationDestination::Bark {
+                base_url: base_url.clone(),
+                device_key: "downward".to_string(),
+            },
+            vec![MonitoringTarget {
+                label: "target".to_string(),
+                point: GeoPoint {
+                    latitude: 35.0,
+                    longitude: 105.0,
+                },
+                region: Default::default(),
+            }],
+            vec![AlertRule::EarthquakeWarning {
+                sources: crate::models::SourceSelection::All,
+                estimated_intensity_bands: vec![crate::models::IntensityBand {
+                    min: 5,
+                    max: 7,
+                    interruption_level: InterruptionLevel::Critical,
+                }],
+            }],
+        );
+        storage.subscription_manager().upsert_subscription(sub)?;
+        let notifier = BarkNotifier::new(
+            vec![base_url],
+            2,
+            2,
+            crate::delivery::BarkPushConfig::new(None, 10, "test".to_string(), false),
+        )?;
+        let links = NotificationLinkService::for_test(&storage);
+        let runtime = EventRuntime::for_test_with_policy(
+            storage.clone(),
+            notifier,
+            links,
+            EventPolicy {
+                push_updates: false,
+                magnitude_correction_min_delta: 0.3,
+                ..EventPolicy::default()
+            },
+        )?;
+
+        let first =
+            deliver_warning_event(&runtime, &storage, warning_event(1, 6.0), &mut payload_rx)
+                .await?;
+        anyhow::ensure!(
+            first["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("地震播报"))
+        );
+
+        let downward =
+            deliver_warning_event(&runtime, &storage, warning_event(2, 3.5), &mut payload_rx)
+                .await?;
+        anyhow::ensure!(
+            downward["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("震级修正 · "))
+        );
+        anyhow::ensure!(
+            downward["subtitle"]
+                .as_str()
+                .is_some_and(|subtitle| subtitle.contains("M6.0→M3.5"))
+        );
+        anyhow::ensure!(downward["level"] == "passive");
+
+        server.abort();
+        let _aborted = server.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upward_correction_into_band_sends_normal_alert_to_new_subscriber() -> Result<()> {
+        #[derive(Clone)]
+        struct Capture(tokio::sync::mpsc::UnboundedSender<serde_json::Value>);
+
+        async fn push(
+            axum::extract::State(capture): axum::extract::State<Capture>,
+            axum::Json(payload): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            let _sent = capture.0.send(payload);
+            axum::Json(serde_json::json!({ "code": 200 }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (payload_tx, mut payload_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new()
+            .route("/push", axum::routing::post(push))
+            .with_state(Capture(payload_tx));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let directory = tempfile::tempdir()?;
+        let storage = Storage::open(directory.path())?;
+        let base_url = format!("http://{address}");
+        storage
+            .subscription_manager()
+            .upsert_subscription(warning_subscription(&base_url))?;
+        let high_only = Subscription::new(
+            NotificationDestination::Bark {
+                base_url: base_url.clone(),
+                device_key: "highonly".to_string(),
+            },
+            vec![MonitoringTarget {
+                label: "target".to_string(),
+                point: GeoPoint {
+                    latitude: 35.0,
+                    longitude: 105.0,
+                },
+                region: Default::default(),
+            }],
+            vec![AlertRule::EarthquakeWarning {
+                sources: crate::models::SourceSelection::All,
+                estimated_intensity_bands: vec![crate::models::IntensityBand {
+                    min: 6,
+                    max: 7,
+                    interruption_level: InterruptionLevel::Critical,
+                }],
+            }],
+        );
+        storage
+            .subscription_manager()
+            .upsert_subscription(high_only)?;
+
+        let notifier = BarkNotifier::new(
+            vec![base_url],
+            4,
+            4,
+            crate::delivery::BarkPushConfig::new(None, 10, "test".to_string(), false),
+        )?;
+        let links = NotificationLinkService::for_test(&storage);
+        let runtime = EventRuntime::for_test_with_policy(
+            storage.clone(),
+            notifier,
+            links,
+            EventPolicy {
+                push_updates: false,
+                magnitude_correction_min_delta: 0.3,
+                ..EventPolicy::default()
+            },
+        )?;
+
+        // M3.5 only matches `e2edevice`, not `highonly`.
+        let first =
+            deliver_warning_event(&runtime, &storage, warning_event(1, 3.5), &mut payload_rx)
+                .await?;
+        anyhow::ensure!(first["device_key"] == "e2edevice");
+        anyhow::ensure!(payload_rx.try_recv().is_err());
+
+        // M6.0 reaches both: `e2edevice` gets a correction notice, while `highonly` gets a fresh alert.
+        storage.inner().ingest_with_cursor(
+            ProviderChannel::Wolfx,
+            vec![warning_event(2, 6.0)],
+            None,
+        )?;
+        let job = runtime
+            .inner
+            .coordinator
+            .process_next()?
+            .context("missing second MatchJob")?;
+        for batch_id in runtime.process_match_job(job).await? {
+            let batch = storage
+                .inner()
+                .pending_delivery_batch(batch_id)?
+                .context("missing DeliveryBatch")?;
+            runtime.process_delivery_batch(batch).await?;
+        }
+        let mut received = std::collections::HashMap::new();
+        for _ in 0..2 {
+            let payload = tokio::time::timeout(Duration::from_secs(2), payload_rx.recv())
+                .await
+                .context("Bark request did not arrive")?
+                .context("Bark payload channel closed")?;
+            let key = payload["device_key"]
+                .as_str()
+                .context("missing device_key")?
+                .to_string();
+            received.insert(key, payload);
+        }
+        let existing_payload = received.get("e2edevice").context("missing e2edevice")?;
+        anyhow::ensure!(
+            existing_payload["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("震级修正 · "))
+        );
+        let new_payload = received.get("highonly").context("missing highonly")?;
+        anyhow::ensure!(
+            new_payload["title"].as_str().is_some_and(
+                |title| title.starts_with("地震播报") && !title.starts_with("震级修正")
+            )
+        );
+        anyhow::ensure!(
+            new_payload["subtitle"].as_str().is_some_and(
+                |subtitle| subtitle.contains("M6.0") && !subtitle.contains("M3.5→M6.0")
+            )
+        );
+
+        server.abort();
+        let _aborted = server.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn countdown_refreshes_magnitude_from_suppressed_minor_update() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let storage = Storage::open(directory.path())?;
+        let base_url = "http://127.0.0.1:9".to_string();
+        let sub = warning_subscription(&base_url);
+        storage
+            .subscription_manager()
+            .upsert_subscription(sub.clone())?;
+        let stored = storage
+            .inner()
+            .stored_subscription_by_destination(&sub.destination_id())?
+            .context("missing stored subscription")?;
+        let notifier = BarkNotifier::new(
+            vec![base_url.clone()],
+            2,
+            2,
+            crate::delivery::BarkPushConfig::new(None, 10, "test".to_string(), false),
+        )?;
+        let links = NotificationLinkService::for_test(&storage);
+        let runtime = EventRuntime::for_test_with_policy(
+            storage.clone(),
+            notifier,
+            links,
+            EventPolicy {
+                push_updates: false,
+                magnitude_correction_min_delta: 0.3,
+                ..EventPolicy::default()
+            },
+        )?;
+
+        let first = warning_event(1, 4.5);
+        storage
+            .inner()
+            .ingest_with_cursor(ProviderChannel::Wolfx, vec![first.clone()], None)?;
+        let job = runtime
+            .inner
+            .coordinator
+            .process_next()?
+            .context("missing MatchJob")?;
+        let mut countdown = EarthquakeCountdown {
+            key: CountdownKey {
+                incident_id: job.incident_id.clone(),
+                destination_id: stored.destination_id.0,
+                target_ordinal: 0,
+            },
+            subscription_id: stored.id,
+            generation: stored.generation,
+            recipient: AlertRecipient::new(&stored.subscription, &stored.subscription.targets[0])
+                .to_countdown_recipient(),
+            event: Arc::new(first),
+            timing: AlertTiming {
+                distance_km: 0.0,
+                hypocentral_km: 10.0,
+                estimated_intensity: crate::utils::intensity::estimate_intensity(4.5, 10.0),
+                p_arrival_at_ms: 100_000,
+                s_arrival_at_ms: 110_000,
+            },
+            detail_url: "https://alerts.example.test/detail".to_string(),
+        };
+
+        // A +0.2 update is suppressed by the coordinator, yet updates the incident.
+        storage.inner().ingest_with_cursor(
+            ProviderChannel::Wolfx,
+            vec![warning_event(2, 4.7)],
+            None,
+        )?;
+        anyhow::ensure!(runtime.inner.coordinator.process_next()?.is_none());
+
+        anyhow::ensure!(runtime.refresh_countdown_state(&mut countdown).await);
+        anyhow::ensure!(countdown.event.report_num == 2);
+        anyhow::ensure!(countdown.event.magnitude == Some(4.7));
+        let expected_intensity = crate::utils::intensity::estimate_intensity(4.7, 10.0);
+        anyhow::ensure!((countdown.timing.estimated_intensity - expected_intensity).abs() < 1e-6);
+
+        // Cancellation stops the countdown on the next refresh.
+        let mut cancel = warning_event(3, 4.7);
+        cancel.cancel = true;
+        storage
+            .inner()
+            .ingest_with_cursor(ProviderChannel::Wolfx, vec![cancel], None)?;
+        drop(runtime.inner.coordinator.process_next()?);
+        anyhow::ensure!(!runtime.refresh_countdown_state(&mut countdown).await);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delivery_engine_does_not_let_notified_batch_overtake_earlier_pending_batch()
+    -> Result<()> {
+        #[derive(Clone)]
+        struct State {
+            release_first: Arc<tokio::sync::Notify>,
+            calls: Arc<AtomicUsize>,
+            subtitles: tokio::sync::mpsc::UnboundedSender<String>,
+        }
+
+        async fn push(
+            axum::extract::State(state): axum::extract::State<State>,
+            axum::Json(payload): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            let call = state.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(subtitle) = payload.get("subtitle").and_then(serde_json::Value::as_str) {
+                let _sent = state.subtitles.send(subtitle.to_string());
+            }
+            if call == 0 {
+                state.release_first.notified().await;
+            }
+            axum::Json(serde_json::json!({ "code": 200 }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (subtitles_tx, mut subtitles_rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = State {
+            release_first: Arc::new(tokio::sync::Notify::new()),
+            calls: Arc::new(AtomicUsize::new(0)),
+            subtitles: subtitles_tx,
+        };
+        let app = axum::Router::new()
+            .route("/push", axum::routing::post(push))
+            .with_state(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let directory = tempfile::tempdir()?;
+        let storage = Storage::open(directory.path())?;
+        let url = format!("http://{address}");
+        let sub = test_subscription(&url, "ordereddevice");
+        storage
+            .subscription_manager()
+            .upsert_subscription(sub.clone())?;
+        let stored = storage
+            .inner()
+            .stored_subscription_by_destination(&sub.destination_id())?
+            .context("missing subscription")?;
+
+        let job1 = persist_test_event(&storage.inner(), test_delivery_event(1, "order-1"))?;
+        let job2 = persist_test_event(&storage.inner(), test_delivery_event(2, "order-2"))?;
+        let job3 = persist_test_event(&storage.inner(), test_delivery_event(3, "order-3"))?;
+        let b1 = test_delivery_batch(
+            1,
+            &job1,
+            stored.destination_id,
+            stored.id,
+            stored.generation,
+        );
+        let b2 = test_delivery_batch(
+            2,
+            &job2,
+            stored.destination_id,
+            stored.id,
+            stored.generation,
+        );
+        let b3 = test_delivery_batch(
+            3,
+            &job3,
+            stored.destination_id,
+            stored.id,
+            stored.generation,
+        );
+        storage.inner().commit_match_batches(job1.id, &[b1])?;
+        storage.inner().commit_match_batches(job2.id, &[b2])?;
+        storage.inner().commit_match_batches(job3.id, &[b3])?;
+
+        let notifier = BarkNotifier::new(
+            vec![url],
+            4,
+            4,
+            crate::delivery::BarkPushConfig::new(None, 10, "test".to_string(), false),
+        )?;
+        let links = NotificationLinkService::for_test(&storage);
+        let runtime = EventRuntime::for_test(storage.clone(), notifier, links)?;
+        runtime.inner.closing.store(true, Ordering::Release);
+        runtime.inner.match_stopped.store(true, Ordering::Release);
+        // Put batch 3 ahead of batch 2 in the wakeup queue.
+        let _pushed = runtime.inner.delivery_ready.try_push(ReadyDeliveryBatch(3));
+        let delivery_runtime = runtime.clone();
+        let delivery = tokio::spawn(async move { delivery_runtime.run_delivery_engine().await });
+
+        let first = tokio::time::timeout(Duration::from_secs(2), subtitles_rx.recv())
+            .await
+            .context("first request did not arrive")?
+            .context("subtitle channel closed")?;
+        anyhow::ensure!(first.starts_with("order-1"));
+        state.release_first.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), delivery)
+            .await
+            .context("delivery engine did not stop")?
+            .context("delivery engine failed")??;
+        let second = subtitles_rx.try_recv().context("missing order-2")?;
+        let third = subtitles_rx.try_recv().context("missing order-3")?;
+        anyhow::ensure!(second.starts_with("order-2"));
+        anyhow::ensure!(third.starts_with("order-3"));
+
+        server.abort();
         let _aborted = server.await;
         Ok(())
     }

@@ -1,14 +1,12 @@
 //! 手工演练工具：向真实数据库写入一条合成地震预警并走完整投递链路。
 //!
-//! 仅在 `--features benchmarks` 构建时编译，不会进入正式镜像。运行前必须停止
+//! 仅在 `--features drill` 构建时编译，不会进入正式镜像。运行前必须停止
 //! 生产服务，否则 Fjall 的单写锁会拒绝打开数据库。
 
 use crate::config::{Config, load_dotenv};
 use crate::delivery::{BarkNotifier, BarkPushConfig, NotificationLinkService};
 use crate::events::{EventCoordinator, EventPolicy};
-use crate::models::{
-    DisasterCategory, DisasterEvent, IntensityBand, MonitoringTarget, ProviderChannel,
-};
+use crate::models::{DisasterCategory, DisasterEvent, IntensityBand, MonitoringTarget};
 use crate::runtime::EventRuntime;
 use crate::storage::{Storage, try_now_millis};
 use crate::utils::intensity::estimate_intensity;
@@ -40,16 +38,20 @@ pub fn run_test_alert() -> Result<()> {
                     .alerts
                     .iter()
                     .find(|rule| rule.category() == DisasterCategory::EarthquakeWarning)?;
-                Some((target.clone(), eew_bands(rule)))
+                let source = accepted_eew_source(rule)?;
+                Some((target.clone(), eew_bands(rule), source))
             })
         })
         .collect::<Vec<_>>();
-    let geometry = drill_targets
+    let (geometry, source) = drill_targets
         .iter()
-        .find_map(|(target, bands)| search_geometry(target, bands))
-        .context("所选订阅的地震预警强度区间无法用合成事件命中，请检查订阅的烈度规则")?;
+        .find_map(|(target, bands, source)| {
+            search_geometry(target, bands).map(|geometry| (geometry, *source))
+        })
+        .context("所选订阅的地震预警强度区间或来源规则无法用合成事件命中，请检查订阅规则")?;
     tracing::info!(
         event = "drill.geometry",
+        source = source.id,
         latitude = geometry.latitude,
         longitude = geometry.longitude,
         magnitude = geometry.magnitude,
@@ -91,6 +93,7 @@ pub fn run_test_alert() -> Result<()> {
     runtime_handle.block_on(async {
         let event_id = format!("drill-{}", try_now_millis()?);
         let first = drill_event(
+            source,
             &event_id,
             1,
             geometry.magnitude,
@@ -106,6 +109,7 @@ pub fn run_test_alert() -> Result<()> {
         );
 
         let revised = drill_event(
+            source,
             &event_id,
             2,
             geometry.magnitude + CORRECTION_DELTA,
@@ -134,6 +138,22 @@ struct DrillGeometry {
     intensity: f64,
 }
 
+fn accepted_eew_source(
+    rule: &crate::models::AlertRule,
+) -> Option<&'static crate::source_registry::SourceDefinition> {
+    let crate::models::AlertRule::EarthquakeWarning { sources, .. } = rule else {
+        return None;
+    };
+    match sources {
+        crate::models::SourceSelection::All => crate::source_registry::find("wolfx.cenc_eew"),
+        crate::models::SourceSelection::Include { ids } => ids.iter().find_map(|id| {
+            crate::source_registry::find(id).filter(|source| {
+                !source.hidden && source.category == DisasterCategory::EarthquakeWarning
+            })
+        }),
+    }
+}
+
 fn eew_bands(rule: &crate::models::AlertRule) -> Vec<IntensityBand> {
     match rule {
         crate::models::AlertRule::EarthquakeWarning {
@@ -156,13 +176,19 @@ fn search_geometry(target: &MonitoringTarget, bands: &[IntensityBand]) -> Option
                 if intensity < f64::from(band.min) || intensity > f64::from(band.max) {
                     continue;
                 }
-                // 震级修正后强度会上移，要求仍有 1.0 的余量。
+                // 震级修正后强度会上移，保证仍落在同一区间内。
                 let revised = estimate_intensity(magnitude + CORRECTION_DELTA, hypocentral);
                 if revised > f64::from(band.max) {
                     continue;
                 }
+                let delta_lat = f64::from(distance) / 111.32;
+                let latitude = if target.point.latitude + delta_lat <= 85.0 {
+                    target.point.latitude + delta_lat
+                } else {
+                    (target.point.latitude - delta_lat).max(-85.0)
+                };
                 return Some(DrillGeometry {
-                    latitude: target.point.latitude + f64::from(distance) / 111.32,
+                    latitude,
                     longitude: target.point.longitude,
                     magnitude,
                     intensity,
@@ -174,6 +200,7 @@ fn search_geometry(target: &MonitoringTarget, bands: &[IntensityBand]) -> Option
 }
 
 fn drill_event(
+    source: &crate::source_registry::SourceDefinition,
     event_id: &str,
     report_num: u32,
     magnitude: f64,
@@ -182,8 +209,8 @@ fn drill_event(
 ) -> DisasterEvent {
     DisasterEvent {
         category: DisasterCategory::EarthquakeWarning,
-        channel: ProviderChannel::Wolfx,
-        source: "wolfx.cenc_eew".to_string(),
+        channel: source.channel,
+        source: source.id.to_string(),
         event_id: event_id.to_string(),
         revision: report_num.to_string(),
         report_num,
@@ -199,7 +226,7 @@ fn drill_event(
         occurred_at: current_utc_timestamp(),
         final_report: false,
         cancel: false,
-        training: false,
+        training: true,
     }
 }
 

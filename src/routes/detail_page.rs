@@ -1,7 +1,7 @@
 use crate::delivery::{
     NotificationRuleSnapshot, NotificationSnapshot, NotificationSourcesSnapshot,
 };
-use crate::models::{DisasterEvent, IncidentRecord, IncidentReportSummary};
+use crate::models::{DisasterCategory, DisasterEvent, IncidentRecord, IncidentReportSummary};
 use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
@@ -17,6 +17,13 @@ pub(crate) fn render_incident_page(
     incident: Option<&IncidentRecord>,
     tianditu_key: Option<&str>,
 ) -> String {
+    let latest = latest_source_event(snapshot, incident);
+    let latest_report_num = latest.map_or(snapshot.event.report_num, |event| event.report_num);
+    let latest_final = latest.map_or(snapshot.event.final_report, |event| event.final_report);
+    let latest_cancel = latest.map_or(snapshot.event.cancel, |event| event.cancel);
+    let live_poll = snapshot.event.category == DisasterCategory::EarthquakeWarning
+        && !latest_final
+        && !latest_cancel;
     let mut html = String::with_capacity(36 * 1024);
     html.push_str("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\"><meta name=\"color-scheme\" content=\"light\"><title>");
     escape_into(&snapshot.event.title, &mut html);
@@ -24,7 +31,11 @@ pub(crate) fn render_incident_page(
     html.push_str(DETAIL_STYLE);
     html.push_str("</style></head><body class=\"detail-page\"><header class=\"map-hero\"><div class=\"map-stage\"><div id=\"incident-map\" class=\"incident-map\" aria-label=\"灾害事件与关注地点地图\" data-tianditu-key=\"");
     escape_into(tianditu_key.unwrap_or_default(), &mut html);
-    html.push_str("\">");
+    html.push('"');
+    if live_poll {
+        html.push_str(" data-live-poll=\"1\"");
+    }
+    html.push('>');
     render_map_fallback(snapshot, incident, &mut html);
     render_map_data(snapshot, incident, &mut html);
     html.push_str("</div><div class=\"map-shade\" aria-hidden=\"true\"></div></div><div class=\"hero-topbar\"><div class=\"hero-brand\"><span class=\"brand-symbol\" aria-hidden=\"true\"></span><span>灾害态势</span></div></div><div class=\"hero-layout\"><section class=\"floating-panel event-panel\" aria-labelledby=\"overview-heading\"><div class=\"panel-topline\"><div class=\"trust-row\"><span class=\"category\">");
@@ -34,19 +45,20 @@ pub(crate) fn render_incident_page(
         html.push_str("<span class=\"training\">演练 / 测试</span>");
     }
     html.push_str("</div>");
-    html.push_str(incident.map_or_else(
+    let hero_badge = incident.map_or_else(
         || status_badge(snapshot.event.cancel, snapshot.event.final_report),
         aggregate_status_badge,
-    ));
+    );
+    html.push_str(&hero_badge.replacen("<span ", "<span id=\"event-status-badge\" ", 1));
     html.push_str(
         "</div><span class=\"section-kicker\">事件态势</span><h1 id=\"overview-heading\">",
     );
     escape_into(&snapshot.event.title, &mut html);
     html.push_str("</h1><p class=\"headline-meta\">");
     escape_into(&snapshot.event.source, &mut html);
-    html.push_str(" · 第 ");
-    html.push_str(&snapshot.event.report_num.to_string());
-    html.push_str(" 报 · ");
+    html.push_str(" · 第 <span id=\"headline-report-num\">");
+    html.push_str(&latest_report_num.to_string());
+    html.push_str("</span> 报 · ");
     escape_into(&snapshot.event.occurred_at, &mut html);
     html.push_str("</p><div class=\"hero-metrics\">");
     let magnitude = displayed_magnitude(snapshot, incident);
@@ -109,10 +121,13 @@ pub(crate) fn render_incident_page(
     }
     html.push_str("</small></div></div>");
     if let Some(timing) = snapshot.timing {
+        let intensity =
+            displayed_intensity(snapshot, incident).unwrap_or(timing.estimated_intensity);
         html.push_str("<dl class=\"impact-metrics\">");
-        impact_metric(
+        impact_metric_with_id(
             "预计烈度",
-            &format!("{:.1}", timing.estimated_intensity),
+            &format!("{intensity:.1}"),
+            Some("impact-intensity"),
             &mut html,
         );
         impact_metric(
@@ -124,7 +139,11 @@ pub(crate) fn render_incident_page(
     } else {
         html.push_str("<p class=\"empty-note\">暂未提供影响估算</p>");
     }
-    html.push_str("</section></div><div class=\"map-footer\"><div class=\"map-legend\"><span><i class=\"legend-dot event\"></i>事件位置</span><span><i class=\"legend-dot current\"></i>最新报告</span><span><i class=\"legend-dot target\"></i>关注地点</span></div><button id=\"map-fit-button\" class=\"map-fit-button\" type=\"button\" title=\"显示全部位置\" aria-label=\"显示全部位置\"><span class=\"fit-icon\" aria-hidden=\"true\"></span></button></div><div class=\"map-attribution\">地图数据 © <a href=\"https://www.tianditu.gov.cn/\" rel=\"noreferrer\">天地图</a></div></header><main class=\"detail-main\">");
+    html.push_str("</section></div><div class=\"map-footer\"><div class=\"map-legend\"><span><i class=\"legend-dot event\"></i>事件位置</span><span><i class=\"legend-dot current\"></i>最新报告</span><span><i class=\"legend-dot target\"></i>关注地点</span></div><button id=\"map-fit-button\" class=\"map-fit-button\" type=\"button\" title=\"显示全部位置\" aria-label=\"显示全部位置\"><span class=\"fit-icon\" aria-hidden=\"true\"></span></button></div>");
+    if tianditu_key.is_some() {
+        html.push_str("<div class=\"map-attribution\">地图数据 © <a href=\"https://www.tianditu.gov.cn/\" rel=\"noreferrer\">天地图</a></div>");
+    }
+    html.push_str("</header><main class=\"detail-main\">");
 
     html.push_str("<section class=\"detail-band regions-band\" aria-labelledby=\"regions-heading\"><div class=\"section-heading\"><div><span class=\"section-kicker\">影响范围</span><h2 id=\"regions-heading\">可能受影响区域</h2></div>");
     if let Some(timing) = snapshot.timing {
@@ -172,14 +191,18 @@ pub(crate) fn render_incident_page(
     );
     fact("事件等级", &snapshot.event.level.to_string(), &mut html);
     if let Some(magnitude) = magnitude {
+        let attrs = snapshot.event.magnitude.map_or_else(
+            || " id=\"fact-magnitude\"".to_string(),
+            |issued| format!(" id=\"fact-magnitude\" data-issued-magnitude=\"{issued:.1}\""),
+        );
         if Some(magnitude) == snapshot.event.magnitude {
-            fact("震级", &format!("M{magnitude:.1}"), &mut html);
+            fact_with_attrs("震级", &format!("M{magnitude:.1}"), &attrs, &mut html);
         } else {
             let revised = snapshot.event.magnitude.map_or_else(
                 || format!("M{magnitude:.1}（已修正）"),
                 |issued| format!("M{issued:.1} → M{magnitude:.1}"),
             );
-            fact("震级", &revised, &mut html);
+            fact_with_attrs("震级", &revised, &attrs, &mut html);
         }
     }
     if let Some(depth) = snapshot.event.depth_km {
@@ -444,21 +467,48 @@ fn render_map_fallback(
     html.push_str("<text class=\"fallback-caption\" x=\"34\" y=\"665\">灾害位置态势</text></svg>");
 }
 
+pub(crate) fn latest_source_event<'a>(
+    snapshot: &NotificationSnapshot,
+    incident: Option<&'a IncidentRecord>,
+) -> Option<&'a DisasterEvent> {
+    incident.and_then(|incident| {
+        incident.latest_by_source.iter().find(|event| {
+            event.category == snapshot.event.category
+                && event.source == snapshot.event.source
+                && event.event_id == snapshot.event.source_event_id
+        })
+    })
+}
+
 /// Magnitude a reader should see now: the newest report of the same source
 /// event when the incident moved on after the notification was rendered.
 pub(crate) fn displayed_magnitude(
     snapshot: &NotificationSnapshot,
     incident: Option<&IncidentRecord>,
 ) -> Option<f64> {
-    incident
-        .and_then(|incident| {
-            incident.latest_by_source.iter().find(|event| {
-                event.source == snapshot.event.source
-                    && event.event_id == snapshot.event.source_event_id
-            })
-        })
+    latest_source_event(snapshot, incident)
         .and_then(|event| event.magnitude)
         .or(snapshot.event.magnitude)
+}
+
+/// Estimated intensity at the target matching `displayed_magnitude`.
+pub(crate) fn displayed_intensity(
+    snapshot: &NotificationSnapshot,
+    incident: Option<&IncidentRecord>,
+) -> Option<f64> {
+    let timing = snapshot.timing?;
+    if snapshot.event.category != DisasterCategory::EarthquakeWarning {
+        return Some(timing.estimated_intensity);
+    }
+    let magnitude = displayed_magnitude(snapshot, incident)?;
+    if Some(magnitude) != snapshot.event.magnitude {
+        Some(crate::utils::intensity::estimate_intensity(
+            magnitude,
+            timing.hypocentral_distance_km,
+        ))
+    } else {
+        Some(timing.estimated_intensity)
+    }
 }
 
 fn hero_metric(label: &str, value: &str, primary: bool, html: &mut String) {
@@ -491,9 +541,20 @@ fn hero_metric_with_id(
 }
 
 fn impact_metric(label: &str, value: &str, html: &mut String) {
+    impact_metric_with_id(label, value, None, html);
+}
+
+fn impact_metric_with_id(label: &str, value: &str, id: Option<&str>, html: &mut String) {
     html.push_str("<div><dt>");
     escape_into(label, html);
-    html.push_str("</dt><dd>");
+    match id {
+        Some(id) => {
+            html.push_str("</dt><dd id=\"");
+            escape_into(id, html);
+            html.push_str("\">");
+        }
+        None => html.push_str("</dt><dd>"),
+    }
     escape_into(value, html);
     html.push_str("</dd></div>");
 }
@@ -722,9 +783,15 @@ fn render_region_list(regions: &[String], html: &mut String) {
 }
 
 fn fact(label: &str, value: &str, html: &mut String) {
+    fact_with_attrs(label, value, "", html);
+}
+
+fn fact_with_attrs(label: &str, value: &str, dd_attrs: &str, html: &mut String) {
     html.push_str("<div><dt>");
     escape_into(label, html);
-    html.push_str("</dt><dd>");
+    html.push_str("</dt><dd");
+    html.push_str(dd_attrs);
+    html.push('>');
     escape_into(value, html);
     html.push_str("</dd></div>");
 }
@@ -883,7 +950,7 @@ fn apply_detail_headers(headers: &mut HeaderMap) {
     headers.insert(header::EXPIRES, HeaderValue::from_static("0"));
     headers.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("strict-origin"),
     );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -958,8 +1025,8 @@ a{color:inherit}h1,h2,h3{overflow-wrap:anywhere}h1{margin:0;font-size:30px;line-
 "#;
 
 const DETAIL_SCRIPT: &str = r##"
-(()=>{const container=document.querySelector("#incident-map");const data=document.querySelector("#map-data");if(!container||!data||!window.L)return;const mapKey=container.dataset.tiandituKey||"";if(!mapKey)return;const points=[...data.querySelectorAll(".map-point-data")].map(node=>({role:node.dataset.role,label:node.dataset.label||"",lat:Number(node.dataset.lat),lon:Number(node.dataset.lon),radius:Number(node.dataset.radiusKm||0)})).filter(point=>Number.isFinite(point.lat)&&Number.isFinite(point.lon));if(!points.length)return;const map=L.map(container,{attributionControl:false,zoomControl:false,scrollWheelZoom:true,minZoom:2,maxZoom:18});container.classList.add("map-enhanced");container.closest(".map-hero")?.classList.add("map-ready");const tileUrl=layer=>`https://t{s}.tianditu.gov.cn/${layer}_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=${layer}&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk=${encodeURIComponent(mapKey)}`;const tileOptions={subdomains:["0","1","2","3","4","5","6","7"],maxZoom:18,crossOrigin:true};const tiles=L.tileLayer(tileUrl("vec"),tileOptions);tiles.once("load",()=>container.classList.add("tiles-ready"));tiles.addTo(map);L.tileLayer(tileUrl("cva"),tileOptions).addTo(map);L.control.zoom({position:"topright"}).addTo(map);const bounds=L.latLngBounds([]);let eventPoint=null;let targetPoint=null;for(const point of points){const size=point.role==="current"?20:24;const icon=L.divIcon({className:"",html:`<span class="incident-marker ${point.role}"></span>`,iconSize:[size,size],iconAnchor:[size/2,size/2]});const marker=L.marker([point.lat,point.lon],{icon,zIndexOffset:point.role==="target"?300:point.role==="event"?200:100}).addTo(map);const label=document.createElement("span");label.textContent=point.label;marker.bindTooltip(label,{direction:"top",offset:[0,-14]});bounds.extend(marker.getLatLng());if(point.role==="event"&&!eventPoint)eventPoint=point;if(point.role==="target"&&!targetPoint)targetPoint=point;if(point.role==="event"&&point.radius>0){L.circle([point.lat,point.lon],{radius:point.radius*1000,color:"#df4b3f",weight:1.5,opacity:.7,fillColor:"#df4b3f",fillOpacity:.07,interactive:false}).addTo(map);bounds.extend(L.latLng(point.lat,point.lon).toBounds(point.radius*2000))}}if(eventPoint&&targetPoint)L.polyline([[eventPoint.lat,eventPoint.lon],[targetPoint.lat,targetPoint.lon]],{color:"#3e7063",weight:2,dashArray:"7 8",opacity:.7,interactive:false}).addTo(map);const fit=()=>{if(points.length===1&&!points[0].radius){map.setView([points[0].lat,points[0].lon],7);return}map.fitBounds(bounds.pad(.2),{paddingTopLeft:[48,72],paddingBottomRight:[48,72],maxZoom:9})};fit();document.querySelector("#map-fit-button")?.addEventListener("click",fit);requestAnimationFrame(()=>map.invalidateSize())})();
-(()=>{const target=document.querySelector("#hero-magnitude");if(!target)return;const url=location.pathname.replace(/\/+$/,"")+"/magnitude";let timer=0;const poll=async()=>{try{const response=await fetch(url,{headers:{accept:"application/json"},credentials:"omit",cache:"no-store"});if(response.ok){const payload=await response.json();if(Number.isFinite(payload.magnitude)){target.textContent=`M${payload.magnitude.toFixed(1)}`}}}catch{}finally{timer=window.setTimeout(poll,20000)}};timer=window.setTimeout(poll,20000)})();
+(()=>{const container=document.querySelector("#incident-map");const data=document.querySelector("#map-data");if(!container||!data||!window.L)return;const mapKey=container.dataset.tiandituKey||"";if(!mapKey)return;const points=[...data.querySelectorAll(".map-point-data")].map(node=>({role:node.dataset.role,label:node.dataset.label||"",lat:Number(node.dataset.lat),lon:Number(node.dataset.lon),radius:Number(node.dataset.radiusKm||0)})).filter(point=>Number.isFinite(point.lat)&&Number.isFinite(point.lon));if(!points.length)return;const map=L.map(container,{attributionControl:false,zoomControl:false,scrollWheelZoom:true,minZoom:2,maxZoom:18});container.classList.add("map-enhanced");container.closest(".map-hero")?.classList.add("map-ready");const tileUrl=layer=>`https://t{s}.tianditu.gov.cn/${layer}_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=${layer}&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk=${encodeURIComponent(mapKey)}`;const tileOptions={subdomains:["0","1","2","3","4","5","6","7"],maxZoom:18};const tiles=L.tileLayer(tileUrl("vec"),tileOptions);tiles.once("load",()=>container.classList.add("tiles-ready"));tiles.addTo(map);L.tileLayer(tileUrl("cva"),tileOptions).addTo(map);L.control.zoom({position:"topright"}).addTo(map);const bounds=L.latLngBounds([]);let eventPoint=null;let targetPoint=null;for(const point of points){const size=point.role==="current"?20:24;const icon=L.divIcon({className:"",html:`<span class="incident-marker ${point.role}"></span>`,iconSize:[size,size],iconAnchor:[size/2,size/2]});const marker=L.marker([point.lat,point.lon],{icon,zIndexOffset:point.role==="target"?300:point.role==="event"?200:100}).addTo(map);const label=document.createElement("span");label.textContent=point.label;marker.bindTooltip(label,{direction:"top",offset:[0,-14]});bounds.extend(marker.getLatLng());if(point.role==="event"&&!eventPoint)eventPoint=point;if(point.role==="target"&&!targetPoint)targetPoint=point;if(point.role==="event"&&point.radius>0){L.circle([point.lat,point.lon],{radius:point.radius*1000,color:"#df4b3f",weight:1.5,opacity:.7,fillColor:"#df4b3f",fillOpacity:.07,interactive:false}).addTo(map);bounds.extend(L.latLng(point.lat,point.lon).toBounds(point.radius*2000))}}if(eventPoint&&targetPoint)L.polyline([[eventPoint.lat,eventPoint.lon],[targetPoint.lat,targetPoint.lon]],{color:"#3e7063",weight:2,dashArray:"7 8",opacity:.7,interactive:false}).addTo(map);const fit=()=>{if(points.length===1&&!points[0].radius){map.setView([points[0].lat,points[0].lon],7);return}map.fitBounds(bounds.pad(.2),{paddingTopLeft:[48,72],paddingBottomRight:[48,72],maxZoom:9})};fit();document.querySelector("#map-fit-button")?.addEventListener("click",fit);requestAnimationFrame(()=>map.invalidateSize())})();
+(()=>{if(!document.querySelector('[data-live-poll="1"]'))return;const hero=document.querySelector("#hero-magnitude");const fact=document.querySelector("#fact-magnitude");const report=document.querySelector("#headline-report-num");const intensity=document.querySelector("#impact-intensity");const badge=document.querySelector("#event-status-badge");const url=location.pathname.replace(/\/+$/,"")+"/magnitude";let timer=0;let polls=0;let errors=0;let stopped=false;const stop=()=>{stopped=true;if(timer){clearTimeout(timer);timer=0}};const schedule=(ms)=>{if(stopped||document.visibilityState==="hidden"||polls>=200)return;if(timer)clearTimeout(timer);timer=window.setTimeout(poll,ms)};const apply=(p)=>{if(hero&&Number.isFinite(p.magnitude))hero.textContent=`M${p.magnitude.toFixed(1)}`;if(fact&&Number.isFinite(p.magnitude)){const issued=fact.dataset.issuedMagnitude;fact.textContent=issued&&Number(issued)!==p.magnitude?`M${issued} → M${p.magnitude.toFixed(1)}`:`M${p.magnitude.toFixed(1)}`}if(report&&Number.isInteger(p.report_num))report.textContent=String(p.report_num);if(intensity&&Number.isFinite(p.estimated_intensity))intensity.textContent=p.estimated_intensity.toFixed(1);if(badge&&(p.cancel||p.final_report)){badge.className=p.cancel?"status cancel":"status final";badge.textContent=p.cancel?"已解除":"终报"}};const poll=async()=>{if(stopped||document.visibilityState==="hidden"||polls>=200)return;polls+=1;try{const response=await fetch(url,{headers:{accept:"application/json"},credentials:"omit",cache:"no-store"});if(response.status===404){stop();return}if(!response.ok){errors+=1;if(errors>=5)stop();else schedule(3000);return}errors=0;const payload=await response.json();apply(payload);if(payload.final_report||payload.cancel){stop();return}}catch{errors+=1;if(errors>=5){stop();return}}schedule(3000)};document.addEventListener("visibilitychange",()=>{if(!stopped&&document.visibilityState!=="hidden")schedule(0)});schedule(3000)})();
 "##;
 
 #[cfg(test)]
@@ -1121,7 +1188,34 @@ mod tests {
         let html = render_incident_page(&snapshot, Some(&incident), Some("test-key"));
         assert!(html.contains("id=\"hero-magnitude\">M5.4"));
         assert!(html.contains("M5.0 → M5.4"));
+        assert!(html.contains("id=\"headline-report-num\">2<"));
+        assert!(html.contains("data-live-poll=\"1\""));
         assert!(html.contains("/magnitude"));
+        assert!(html.contains("id=\"impact-intensity\""));
+        assert!(!html.contains(">3.2</dd>"));
+    }
+
+    #[test]
+    fn live_poll_is_disabled_for_terminal_and_non_eew_incidents() {
+        let mut snap = snapshot();
+        snap.event.final_report = true;
+        let final_html = render_incident_page(&snap, None, None);
+        let final_body = final_html.split("<script>").next().unwrap_or("");
+        assert!(!final_body.contains("data-live-poll=\"1\""));
+        assert!(!final_body.contains("class=\"map-attribution\""));
+
+        let mut cancelled_snap = snapshot();
+        cancelled_snap.event.cancel = true;
+        let cancel_html = render_incident_page(&cancelled_snap, None, Some("test-key"));
+        let cancel_body = cancel_html.split("<script>").next().unwrap_or("");
+        assert!(!cancel_body.contains("data-live-poll=\"1\""));
+        assert!(cancel_body.contains("class=\"map-attribution\""));
+
+        let mut report_snap = snapshot();
+        report_snap.event.category = DisasterCategory::EarthquakeReport;
+        let report_html = render_incident_page(&report_snap, None, Some("test-key"));
+        let report_body = report_html.split("<script>").next().unwrap_or("");
+        assert!(!report_body.contains("data-live-poll=\"1\""));
     }
 
     #[test]
@@ -1148,7 +1242,7 @@ mod tests {
             headers
                 .get(header::REFERRER_POLICY)
                 .and_then(|value| value.to_str().ok()),
-            Some("no-referrer")
+            Some("strict-origin")
         );
         assert_eq!(
             headers
@@ -1205,6 +1299,7 @@ mod tests {
         assert!(html.contains("t{s}.tianditu.gov.cn/${layer}_w/wmts"));
         assert!(html.contains("tileUrl(\"vec\")"));
         assert!(html.contains("tileUrl(\"cva\")"));
+        assert!(!html.contains("crossOrigin:true"));
         assert!(html.contains("data-tianditu-key=\"test-key\""));
         assert!(html.contains("class=\"floating-panel event-panel\""));
         assert!(html.contains("class=\"floating-panel impact-panel\""));

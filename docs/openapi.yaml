@@ -211,11 +211,12 @@ paths:
               schema:
                 type: object
                 additionalProperties: false
-                required: [magnitude, report_num, final_report, cancel]
+                required: [magnitude, estimated_intensity, report_num, final_report, cancel]
                 properties:
                   magnitude:
-                    type: number
-                    nullable: true
+                    type: ["number", "null"]
+                  estimated_intensity:
+                    type: ["number", "null"]
                   report_num:
                     type: integer
                     minimum: 0

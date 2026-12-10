@@ -336,6 +336,7 @@
     .map-attribution a { color: inherit; }
     .map-tool-icon.fit::after { content: ""; position: absolute; inset: 7px; border-radius: 50%; background: currentColor; }
     #map.map-unavailable { display: grid; place-items: center; }
+    #map.map-unavailable ~ .map-attribution, #map.map-unavailable ~ .map-mode { display: none; }
     #map.map-unavailable::after {
       content: "地图暂时不可用，请填写经纬度";
       padding: 16px;
@@ -1824,7 +1825,7 @@
             </label>
           </div>
           <div class="disaster-detail" ${expanded ? "" : "hidden"}>
-            ${unavailable ? `<p class="source-empty">此类灾害当前没有可用数据源，订阅保存后不会收到通知；等待新的数据源接入后会自动生效。</p>` : ""}
+            ${unavailable ? `<p class="source-empty">此类灾害当前没有可用数据源，暂不可启用；待新数据源接入后可重新开启并保存订阅。</p>` : ""}
             <div class="source-overview">
               ${category.source_groups.map((group) => `
                 <div class="source-section" data-source-group="${escapeHtml(group.id)}">
@@ -2332,7 +2333,11 @@
       if (!configurationReady) return show("订阅配置尚未加载完成", "error");
       if (!confirm("恢复所有预警类型和规则为默认设置？监测地点和接收设备不会改变。")) return;
       subscriptionDraft.alerts_by_category = Object.fromEntries(optionCategories.map((category) => [
-        category.id, { enabled: true, rule: cloneJson(category.default_alert) },
+        category.id,
+        {
+          enabled: category.source_groups.some((group) => group.sources.length > 0),
+          rule: cloneJson(category.default_alert),
+        },
       ]));
       setNotifyWarning("");
       renderDisasterGroups();

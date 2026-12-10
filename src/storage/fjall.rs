@@ -109,6 +109,13 @@ pub(crate) struct StoragePruneStats {
     pub(crate) events: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryLedgerStatus {
+    None,
+    HasPriorDelivery,
+    AlreadyDelivered,
+}
+
 impl FjallStorage {
     pub(crate) fn open(path: impl AsRef<Path>) -> Result<Self> {
         let db = Database::builder(path)
@@ -685,8 +692,17 @@ impl FjallStorage {
             encode(&record)?,
         );
         batch.remove(&self.compiled_subscriptions, record.id.0.to_be_bytes());
-        let confirmation_destination =
-            confirmation_destination_key(&record.subscription.destination_id());
+        self.remove_confirmation_in_batch(&mut batch, &record.subscription.destination_id())?;
+        batch.commit()?;
+        Ok(true)
+    }
+
+    fn remove_confirmation_in_batch(
+        &self,
+        batch: &mut fjall::OwnedWriteBatch,
+        destination: &crate::models::DestinationId,
+    ) -> Result<()> {
+        let confirmation_destination = confirmation_destination_key(destination);
         if let Some(id) = self
             .meta
             .get(&confirmation_destination)?
@@ -696,8 +712,7 @@ impl FjallStorage {
             batch.remove(&self.meta, confirmation_key(id));
             batch.remove(&self.meta, confirmation_destination);
         }
-        batch.commit()?;
-        Ok(true)
+        Ok(())
     }
 
     fn commit_subscription_change(
@@ -764,6 +779,7 @@ impl FjallStorage {
         }
 
         let mut batch = self.db.batch();
+        let mut expected_postings = std::collections::BTreeMap::<[u8; 20], RoaringBitmap>::new();
         let mut recompiled = 0usize;
         let mut retired_ids = 0usize;
         let mut retired_subscriptions = 0usize;
@@ -771,10 +787,7 @@ impl FjallStorage {
             let summary = record.subscription.drop_retired_sources();
             if summary.changed() {
                 retired_ids = retired_ids.saturating_add(summary.removed_ids);
-                let previous = self.compiled_subscription(record.id)?;
-                if let Some(previous) = previous.as_ref() {
-                    remove_postings(&self.postings, &mut batch, previous)?;
-                }
+                record.generation = record.generation.saturating_add(1);
                 if record.subscription.alerts.is_empty() {
                     // Every rule pointed at a provider that no longer exists, so
                     // the subscription has nothing left to notify about.
@@ -785,10 +798,13 @@ impl FjallStorage {
                         record.id.0.to_be_bytes(),
                         encode(&record)?,
                     );
+                    self.remove_confirmation_in_batch(
+                        &mut batch,
+                        &record.subscription.destination_id(),
+                    )?;
                     retired_subscriptions = retired_subscriptions.saturating_add(1);
                     continue;
                 }
-                record.generation = record.generation.saturating_add(1);
                 batch.insert(
                     &self.subscriptions,
                     record.id.0.to_be_bytes(),
@@ -811,7 +827,12 @@ impl FjallStorage {
                         "subscriptions.recompile_failed"
                     );
                     record.active = false;
+                    record.generation = record.generation.saturating_add(1);
                     batch.remove(&self.compiled_subscriptions, record.id.0.to_be_bytes());
+                    self.remove_confirmation_in_batch(
+                        &mut batch,
+                        &record.subscription.destination_id(),
+                    )?;
                     batch.insert(
                         &self.subscriptions,
                         record.id.0.to_be_bytes(),
@@ -821,7 +842,12 @@ impl FjallStorage {
                     continue;
                 }
             };
-            insert_postings(&self.postings, &mut batch, &compiled)?;
+            for key in MatchPostingKey::for_subscription(&compiled) {
+                expected_postings
+                    .entry(key.encode())
+                    .or_default()
+                    .insert(compiled.subscription_id.posting_offset());
+            }
             batch.insert(
                 &self.compiled_subscriptions,
                 record.id.0.to_be_bytes(),
@@ -829,11 +855,27 @@ impl FjallStorage {
             );
             recompiled = recompiled.saturating_add(1);
         }
+
+        // Reconcile the entire posting index atomically in this batch instead of
+        // calling `update_posting` per subscription (which reads uncommitted keys
+        // from disk and would overwrite earlier subscriptions sharing the same key).
+        for item in self.postings.iter() {
+            let (key, _) = item.into_inner()?;
+            let is_expected = <[u8; 20]>::try_from(key.as_ref())
+                .is_ok_and(|encoded| expected_postings.contains_key(&encoded));
+            if !is_expected {
+                batch.remove(&self.postings, key);
+            }
+        }
+        for (encoded_key, bitmap) in expected_postings {
+            batch.insert(&self.postings, encoded_key, encode_bitmap(&bitmap)?);
+        }
+
         batch.insert(&self.meta, SOURCE_REGISTRY_FINGERPRINT_KEY, fingerprint);
         batch
             .commit()
             .context("failed to recompile subscriptions for the current source registry")?;
-        if retired_ids > 0 {
+        if retired_ids > 0 || retired_subscriptions > 0 {
             tracing::warn!(
                 event = "subscriptions.retired_sources",
                 retired_ids,
@@ -981,7 +1023,7 @@ impl FjallStorage {
         Ok(count)
     }
 
-    #[cfg(any(feature = "migration", feature = "benchmarks"))]
+    #[cfg(any(test, feature = "migration", feature = "benchmarks", feature = "drill"))]
     pub(crate) fn active_subscriptions(&self) -> Result<Vec<StoredSubscription>> {
         let mut records = Vec::new();
         for item in self.subscriptions.iter() {
@@ -993,7 +1035,7 @@ impl FjallStorage {
         Ok(records)
     }
 
-    #[cfg(feature = "migration")]
+    #[cfg(any(test, feature = "migration"))]
     pub(crate) fn verify_posting_consistency(&self) -> Result<()> {
         let mut expected = std::collections::BTreeMap::<[u8; 20], RoaringBitmap>::new();
         for record in self.active_subscriptions()? {
@@ -1922,6 +1964,28 @@ impl FjallStorage {
         Ok(())
     }
 
+    pub(crate) fn delivery_status(
+        &self,
+        incident_id: &IncidentId,
+        category: crate::models::DisasterCategory,
+        destination_id: DestinationNumericId,
+        event_revision: u64,
+    ) -> Result<DeliveryLedgerStatus> {
+        let Some(value) = self
+            .ledger
+            .get(ledger_key(incident_id, category, destination_id.0))?
+        else {
+            return Ok(DeliveryLedgerStatus::None);
+        };
+        let delivery = decode::<StoredDelivery>(&value)?;
+        Ok(if delivery.event_revision == event_revision {
+            DeliveryLedgerStatus::AlreadyDelivered
+        } else {
+            DeliveryLedgerStatus::HasPriorDelivery
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn delivery_recorded(
         &self,
         incident_id: &IncidentId,
@@ -1929,14 +1993,10 @@ impl FjallStorage {
         destination_id: DestinationNumericId,
         event_revision: u64,
     ) -> Result<bool> {
-        self.ledger
-            .get(ledger_key(incident_id, category, destination_id.0))?
-            .map(|value| {
-                decode::<StoredDelivery>(&value)
-                    .map(|delivery| delivery.event_revision == event_revision)
-            })
-            .transpose()
-            .map(Option::unwrap_or_default)
+        Ok(matches!(
+            self.delivery_status(incident_id, category, destination_id, event_revision)?,
+            DeliveryLedgerStatus::AlreadyDelivered
+        ))
     }
 
     pub(crate) fn delivered_rows(
@@ -2419,11 +2479,15 @@ mod tests {
         Ok(())
     }
 
-    fn legacy_record(storage: &FjallStorage, ids: Vec<&str>) -> Result<StoredSubscription> {
+    fn legacy_record(
+        storage: &FjallStorage,
+        device_key: &str,
+        ids: Vec<&str>,
+    ) -> Result<StoredSubscription> {
         let subscription = Subscription::new(
             NotificationDestination::Bark {
                 base_url: "https://api.day.app".to_string(),
-                device_key: "device1".to_string(),
+                device_key: device_key.to_string(),
             },
             vec![MonitoringTarget {
                 label: "home".to_string(),
@@ -2467,11 +2531,33 @@ mod tests {
     fn source_registry_drift_drops_retired_ids_and_recompiles() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let storage = FjallStorage::open(directory.path())?;
-        let mixed = legacy_record(&storage, vec!["fanstudio.jma", "wolfx.cenc_eew"])?;
-        let retired_only = legacy_record(&storage, vec!["fanstudio.jma"])?;
+        let mixed = legacy_record(&storage, "device1", vec!["fanstudio.jma", "wolfx.cenc_eew"])?;
+        let huania_a = legacy_record(&storage, "device2", vec!["huania.earlywarning"])?;
+        let huania_b = legacy_record(&storage, "device3", vec!["huania.earlywarning"])?;
+        let retired_only = legacy_record(&storage, "device4", vec!["fanstudio.jma"])?;
 
-        // Two active records were recompiled or retired.
-        anyhow::ensure!(storage.sync_source_registry()? == 1);
+        // Simulate a stale posting key from an earlier registry ordinal and a
+        // pending confirmation for the soon-to-be-retired subscription.
+        let stale_key = MatchPostingKey {
+            category: DisasterCategory::EarthquakeWarning,
+            source: Some(crate::subscriptions::SourceId(999)),
+            kind: 0,
+            value: 0,
+            id_block: huania_a.id.posting_block(),
+        };
+        let mut stale_bitmap = RoaringBitmap::new();
+        stale_bitmap.insert(huania_a.id.posting_offset());
+        storage
+            .postings
+            .insert(stale_key.encode(), encode_bitmap(&stale_bitmap)?)?;
+        storage.begin_confirmation(
+            999,
+            &retired_only.subscription.destination_id(),
+            b"pending-confirmation".to_vec(),
+        )?;
+
+        // Three surviving active records were recompiled; retired_only was deactivated.
+        anyhow::ensure!(storage.sync_source_registry()? == 3);
 
         let kept = storage
             .stored_subscription(mixed.id)?
@@ -2497,11 +2583,33 @@ mod tests {
                 .all(|rule| !rule.wildcard_source && rule.source_mask & expected_bit != 0)
         );
 
+        // Multiple surviving subscriptions sharing the same posting key must all remain indexed.
+        let huania_key = MatchPostingKey {
+            category: DisasterCategory::EarthquakeWarning,
+            source: Some(crate::subscriptions::source_id("huania.earlywarning")),
+            kind: 0,
+            value: 0,
+            id_block: huania_a.id.posting_block(),
+        };
+        let huania_bitmap = decode_bitmap(
+            &storage
+                .postings
+                .get(huania_key.encode())?
+                .context("missing shared huania posting")?,
+        )?;
+        anyhow::ensure!(huania_bitmap.contains(huania_a.id.posting_offset()));
+        anyhow::ensure!(huania_bitmap.contains(huania_b.id.posting_offset()));
+        anyhow::ensure!(storage.postings.get(stale_key.encode())?.is_none());
+
         let retired = storage
             .stored_subscription(retired_only.id)?
             .context("missing retired subscription")?;
         anyhow::ensure!(!retired.active);
+        anyhow::ensure!(retired.generation == 2);
         anyhow::ensure!(storage.compiled_subscription(retired_only.id)?.is_none());
+        anyhow::ensure!(storage.confirmation_record(999)?.is_none());
+
+        storage.verify_posting_consistency()?;
 
         // A restart with an unchanged registry must not rewrite anything.
         anyhow::ensure!(storage.sync_source_registry()? == 0);

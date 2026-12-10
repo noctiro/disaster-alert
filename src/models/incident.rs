@@ -68,9 +68,11 @@ pub struct IncidentStreamWatermark {
     pub final_report: bool,
     pub cancel: bool,
     pub current_report_updates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_matched_magnitude: Option<f64>,
 }
 
-/// A later report of the same event that revises the magnitude enough tobe
+/// A later report of the same event that revises the magnitude enough to be
 /// worth telling subscribers about.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -239,6 +241,19 @@ impl IncidentRecord {
         self.source_event_keys.extend(additions);
         Ok(changed)
     }
+
+    pub fn record_matched_magnitude(&mut self, event: &DisasterEvent) {
+        if event.magnitude.is_none() {
+            return;
+        }
+        if let Some(watermark) = self
+            .stream_watermarks
+            .iter_mut()
+            .find(|watermark| watermark.matches(event))
+        {
+            watermark.last_matched_magnitude = event.magnitude;
+        }
+    }
 }
 
 impl IncidentStreamWatermark {
@@ -252,6 +267,7 @@ impl IncidentStreamWatermark {
             final_report: event.final_report,
             cancel: event.cancel,
             current_report_updates: Vec::new(),
+            last_matched_magnitude: None,
         };
         watermark.remember_update(event, false);
         watermark

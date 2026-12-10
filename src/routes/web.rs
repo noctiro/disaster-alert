@@ -2,8 +2,8 @@ use crate::delivery::NotificationVerifyError;
 use crate::models::IncidentId;
 use crate::routes::AppState;
 use crate::routes::detail_page::{
-    detail_error, detail_not_found, detail_response, detail_unavailable, displayed_magnitude,
-    render_incident_page,
+    detail_error, detail_not_found, detail_response, detail_unavailable, displayed_intensity,
+    displayed_magnitude, latest_source_event, render_incident_page,
 };
 use axum::{
     Json,
@@ -12,7 +12,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use serde::Serialize;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/index.min.html"));
 const INSTANCE_NOTICE_MARKER: &str = "__DISASTER_ALERT_INSTANCE_NOTICE__";
@@ -40,41 +40,51 @@ const INSTANCE_TERMS_NOTICE: &str = r#"
   </div>
 </dialog>
 "#;
-static ACCEPTED_INDEX_HTML: OnceLock<String> = OnceLock::new();
-static UNACCEPTED_INDEX_HTML: OnceLock<String> = OnceLock::new();
-
 enum DetailLoadError {
     InvalidLink(anyhow::Error),
     Storage(anyhow::Error),
 }
 
 pub(crate) async fn index_handler(State(state): State<AppState>) -> Response {
-    index_response(state.instance_terms_accepted, state.tianditu_key.as_deref())
+    index_response(state.index_html.as_ref().to_owned())
 }
 
-fn index_response(instance_terms_accepted: bool, tianditu_key: Option<&str>) -> Response {
-    let mut response =
-        Html(render_index_html(instance_terms_accepted, tianditu_key)).into_response();
+fn index_response(html: String) -> Response {
+    let mut response = Html(html).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
-fn render_index_html(instance_terms_accepted: bool, tianditu_key: Option<&str>) -> &'static str {
-    let (rendered, notice) = if instance_terms_accepted {
-        (&ACCEPTED_INDEX_HTML, "")
+pub(crate) fn render_index_html(
+    instance_terms_accepted: bool,
+    tianditu_key: Option<&str>,
+) -> String {
+    let notice = if instance_terms_accepted {
+        ""
     } else {
-        (&UNACCEPTED_INDEX_HTML, INSTANCE_TERMS_NOTICE)
+        INSTANCE_TERMS_NOTICE
     };
-    let key = tianditu_key.unwrap_or_default();
-    rendered
-        .get_or_init(|| {
-            INDEX_HTML
-                .replace(INSTANCE_NOTICE_MARKER, notice)
-                .replace(TIANDITU_KEY_MARKER, key)
-        })
-        .as_str()
+    let key = tianditu_key.map(escape_attr).unwrap_or_default();
+    INDEX_HTML
+        .replace(INSTANCE_NOTICE_MARKER, notice)
+        .replace(TIANDITU_KEY_MARKER, &key)
+}
+
+fn escape_attr(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 pub(crate) async fn incident_detail_handler(
@@ -98,6 +108,7 @@ pub(crate) async fn incident_detail_handler(
 #[derive(Serialize)]
 pub(crate) struct LiveMagnitudeResponse {
     magnitude: Option<f64>,
+    estimated_intensity: Option<f64>,
     report_num: u32,
     final_report: bool,
     cancel: bool,
@@ -107,7 +118,7 @@ pub(crate) struct LiveMagnitudeResponse {
 ///
 /// The signed link already authorises reading this incident's notification
 /// snapshot, so exposing the newest magnitude of the same source event adds no
-/// new read surface: it returns a single number, never positions or rules.
+/// new read surface: it returns scalar status fields, never positions or rules.
 pub(crate) async fn incident_magnitude_handler(
     State(state): State<AppState>,
     Path((incident_id, token)): Path<(String, String)>,
@@ -119,14 +130,10 @@ pub(crate) async fn incident_magnitude_handler(
         Ok(loaded) => loaded,
         Err(error) => return error.into_response(),
     };
-    let latest = incident.as_deref().and_then(|incident| {
-        incident.latest_by_source.iter().find(|event| {
-            event.source == snapshot.event.source
-                && event.event_id == snapshot.event.source_event_id
-        })
-    });
+    let latest = latest_source_event(&snapshot, incident.as_deref());
     let body = LiveMagnitudeResponse {
         magnitude: displayed_magnitude(&snapshot, incident.as_deref()),
+        estimated_intensity: displayed_intensity(&snapshot, incident.as_deref()),
         report_num: latest.map_or(snapshot.event.report_num, |event| event.report_num),
         final_report: latest.map_or(snapshot.event.final_report, |event| event.final_report),
         cancel: latest.map_or(snapshot.event.cancel, |event| event.cancel),
@@ -256,7 +263,7 @@ mod tests {
 
     #[test]
     fn index_response_is_not_cached() {
-        let response = index_response(false, Some("test-key"));
+        let response = index_response(render_index_html(false, Some("test-key")));
         assert_eq!(
             response
                 .headers()
@@ -264,5 +271,16 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("no-store")
         );
+    }
+
+    #[test]
+    fn index_html_reflects_tianditu_key_and_escapes_attributes() {
+        let without_key = render_index_html(true, None);
+        let with_key = render_index_html(true, Some("key-123"));
+        let escaped = render_index_html(true, Some("a\"b&c"));
+
+        assert!(without_key.contains("data-tianditu-key=\"\""));
+        assert!(with_key.contains("data-tianditu-key=\"key-123\""));
+        assert!(escaped.contains("data-tianditu-key=\"a&quot;b&amp;c\""));
     }
 }

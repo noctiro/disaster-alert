@@ -295,11 +295,15 @@ impl Subscription {
     pub fn drop_retired_sources(&mut self) -> RetiredSourceSummary {
         let mut summary = RetiredSourceSummary::default();
         self.alerts.retain_mut(|rule| {
+            let category = rule.category();
             let SourceSelection::Include { ids } = rule.sources_mut() else {
                 return true;
             };
             let before = ids.len();
-            ids.retain(|id| crate::source_registry::find(id).is_some());
+            ids.retain(|id| {
+                crate::source_registry::find(id)
+                    .is_some_and(|source| !source.hidden && source.category == category)
+            });
             summary.removed_ids = summary.removed_ids.saturating_add(before - ids.len());
             if ids.is_empty() && before > 0 {
                 summary.removed_rules = summary.removed_rules.saturating_add(1);

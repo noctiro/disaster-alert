@@ -68,7 +68,7 @@ impl EventCoordinator {
         };
         let current = self.storage.incident(&incident_id)?;
         let now_ms = try_now_millis()?;
-        let transition =
+        let mut transition =
             match super::reducer::reduce_incident_at(current.as_ref(), &item.event, now_ms) {
                 Ok(transition) => transition,
                 Err(super::reducer::IncidentError::Capacity(capacity)) => {
@@ -85,6 +85,7 @@ impl EventCoordinator {
                 .context("failed to atomically advance Incident without matching")?;
             return Ok(None);
         };
+        transition.incident.record_matched_magnitude(&item.event);
         let job = MatchJob {
             id: self.storage.next_id("match_job")?,
             incident_id,
@@ -166,10 +167,27 @@ impl EventCoordinator {
             return None;
         }
         let current_magnitude = event.magnitude?;
-        let previous = current.latest_by_source.iter().find(|previous| {
-            previous.source == event.source && previous.event_id == event.event_id
-        })?;
-        let correction = MagnitudeCorrection::new(previous.magnitude?, current_magnitude)?;
+        let previous_magnitude = current
+            .stream_watermarks
+            .iter()
+            .find(|watermark| {
+                watermark.category == event.category
+                    && watermark.source == event.source
+                    && watermark.event_id == event.event_id
+            })
+            .and_then(|watermark| watermark.last_matched_magnitude)
+            .or_else(|| {
+                current
+                    .latest_by_source
+                    .iter()
+                    .find(|previous| {
+                        previous.category == event.category
+                            && previous.source == event.source
+                            && previous.event_id == event.event_id
+                    })
+                    .and_then(|previous| previous.magnitude)
+            })?;
+        let correction = MagnitudeCorrection::new(previous_magnitude, current_magnitude)?;
         // 震级是一位小数，但 f64 减法会有误差：4.8 - 4.5 得到 0.2999999999999998。
         // 不加容差时"正好修正 0.3"会被静默丢弃。
         let reached = correction.delta() + MAGNITUDE_DELTA_EPSILON
@@ -340,10 +358,60 @@ mod tests {
             .process_next()?
             .context("missing correction job")?;
         let correction = correction_job.correction.context("missing correction")?;
-        // The suppressed 4.6 report is still the latest known magnitude, so the
-        // correction is measured from it rather than from the notified 4.5.
-        anyhow::ensure!(correction.previous == 4.6);
+        // The suppressed 4.6 report was never matched/notified, so the
+        // correction is measured from the last notified 4.5 magnitude.
+        anyhow::ensure!(correction.previous == 4.5);
         anyhow::ensure!(correction.current == 5.2);
+        Ok(())
+    }
+
+    #[test]
+    fn gradual_magnitude_drift_triggers_once_cumulative_delta_reaches_threshold() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let storage = FjallStorage::open(directory.path())?;
+        let coordinator = EventCoordinator::with_policy(
+            storage.clone(),
+            EventPolicy {
+                push_updates: false,
+                magnitude_correction_min_delta: 0.3,
+                ..EventPolicy::default()
+            },
+        );
+        let make = |report_num: u32, magnitude: f64| {
+            let mut event = test_event("wolfx.cenc_eew", "drift");
+            event.category = DisasterCategory::EarthquakeWarning;
+            event.report_num = report_num;
+            event.revision = report_num.to_string();
+            event.magnitude = Some(magnitude);
+            event
+        };
+
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![make(1, 4.5)], None)?;
+        let job1 = coordinator.process_next()?.context("missing job 1")?;
+        commit_matched_job(&storage, &job1)?;
+
+        // +0.2 stays suppressed
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![make(2, 4.7)], None)?;
+        anyhow::ensure!(coordinator.process_next()?.is_none());
+
+        // Cumulative +0.4 from last matched 4.5 triggers M4.5 -> M4.9
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![make(3, 4.9)], None)?;
+        let job3 = coordinator.process_next()?.context("missing job 3")?;
+        let corr3 = job3.correction.context("missing correction 3")?;
+        anyhow::ensure!(corr3.previous == 4.5);
+        anyhow::ensure!(corr3.current == 4.9);
+        commit_matched_job(&storage, &job3)?;
+
+        // +0.2 from 4.9 stays suppressed
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![make(4, 5.1)], None)?;
+        anyhow::ensure!(coordinator.process_next()?.is_none());
+
+        // Cumulative +0.3 from 4.9 triggers M4.9 -> M5.2
+        storage.ingest_with_cursor(ProviderChannel::Wolfx, vec![make(5, 5.2)], None)?;
+        let job5 = coordinator.process_next()?.context("missing job 5")?;
+        let corr5 = job5.correction.context("missing correction 5")?;
+        anyhow::ensure!(corr5.previous == 4.9);
+        anyhow::ensure!(corr5.current == 5.2);
         Ok(())
     }
 

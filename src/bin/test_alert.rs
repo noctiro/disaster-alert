@@ -1,4 +1,4 @@
-//! 演练入口：`cargo build --features benchmarks --bin test-alert`
+//! 演练入口：`cargo build --features drill --bin test-alert`
 //!
 //! 向真实数据库写入一条合成地震预警并投递，用来验证 Bark 通知与详情页。
 

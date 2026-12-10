@@ -357,6 +357,10 @@ pub(crate) fn fingerprint() -> [u8; 8] {
             .bytes()
             .chain(std::iter::once(0x1f))
             .chain(source.channel.as_str().bytes())
+            .chain(std::iter::once(0x1f))
+            .chain(source.category.as_str().bytes())
+            .chain(std::iter::once(0x1f))
+            .chain(std::iter::once(u8::from(source.hidden)))
             .chain(std::iter::once(0x1e))
         {
             hash ^= u64::from(byte);

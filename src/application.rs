@@ -132,6 +132,20 @@ async fn run() -> Result<()> {
             .await
             .context("notification context pruning task failed")??;
     let subscriptions = storage.subscription_manager();
+    let sanitize_subscriptions = subscriptions.clone();
+    let sanitized_confirmations = tokio::task::spawn_blocking(move || {
+        sanitize_subscriptions.sanitize_pending_confirmations()
+    })
+    .await
+    .context("subscription confirmation sanitize task failed")?
+    .context("failed to sanitize pending confirmations for the source registry")?;
+    if sanitized_confirmations > 0 {
+        tracing::info!(
+            event = "subscriptions.confirmations_sanitized",
+            count = sanitized_confirmations,
+            "subscriptions.confirmations_sanitized"
+        );
+    }
     let subscription_confirmations =
         SubscriptionConfirmationService::new(subscriptions.clone(), bark_notifier.clone(), 16);
     let state = AppState::new(

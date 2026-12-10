@@ -33,6 +33,8 @@ const INSTANCE_TERMS_REQUIRED_MESSAGE: &str = "当前实例尚未确认部署责
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) instance_terms_accepted: bool,
+    pub(crate) tianditu_key: Option<Arc<str>>,
+    pub(crate) index_html: Arc<str>,
     pub(crate) storage: Storage,
     subscriptions: SubscriptionManager,
     bark_notifier: BarkNotifier,
@@ -61,6 +63,8 @@ impl AppState {
         let bark_urls = bark_notifier.allowed_bark_urls();
         Self {
             instance_terms_accepted: false,
+            tianditu_key: None,
+            index_html: Arc::from(super::web::render_index_html(false, None)),
             storage,
             subscriptions,
             bark_notifier,
@@ -82,6 +86,19 @@ impl AppState {
 
     pub(crate) fn with_instance_terms_accepted(mut self, accepted: bool) -> Self {
         self.instance_terms_accepted = accepted;
+        self.index_html = Arc::from(super::web::render_index_html(
+            self.instance_terms_accepted,
+            self.tianditu_key.as_deref(),
+        ));
+        self
+    }
+
+    pub(crate) fn with_tianditu_key(mut self, key: Option<String>) -> Self {
+        self.tianditu_key = key.map(Arc::from);
+        self.index_html = Arc::from(super::web::render_index_html(
+            self.instance_terms_accepted,
+            self.tianditu_key.as_deref(),
+        ));
         self
     }
 }
@@ -138,7 +155,7 @@ fn parse_reverse_geocode_query(
 ) -> Result<ReverseGeocodeQuery, ApiResponse<ReverseGeocodeResult>> {
     query
         .map(|Query(query)| query)
-        .map_err(|_| ApiResponse::error("坐标参数无效"))
+        .map_err(|_error| ApiResponse::error("坐标参数无效"))
 }
 
 pub(crate) async fn subscribe_handler(
@@ -623,17 +640,17 @@ mod tests {
     }
 
     #[test]
-    fn reverse_geocode_query_rejection_uses_the_api_envelope() {
+    fn reverse_geocode_query_rejection_uses_the_api_envelope() -> anyhow::Result<()> {
         let uri = axum::http::Uri::from_static("/api/reverse-geocode?latitude=31.2");
         let query = Query::<ReverseGeocodeQuery>::try_from_uri(&uri);
-        let response = match parse_reverse_geocode_query(query) {
-            Ok(_) => panic!("missing longitude should be rejected"),
-            Err(response) => response,
+        let Err(response) = parse_reverse_geocode_query(query) else {
+            anyhow::bail!("missing longitude should be rejected");
         };
 
-        assert!(!response.success);
-        assert_eq!(response.message, "坐标参数无效");
-        assert!(response.data.is_none());
+        anyhow::ensure!(!response.success);
+        anyhow::ensure!(response.message == "坐标参数无效");
+        anyhow::ensure!(response.data.is_none());
+        Ok(())
     }
 
     #[test]
@@ -661,19 +678,20 @@ mod tests {
     }
 
     #[test]
-    fn status_response_flattens_subscription_count_and_runtime_metrics() {
+    fn status_response_flattens_subscription_count_and_runtime_metrics() -> anyhow::Result<()> {
         let response = StatusResponse {
             total_subscriptions: 12,
             runtime: RuntimeStatus::default().snapshot(DurableBacklogSnapshot::default()),
         };
-        let value = serde_json::to_value(response).expect("status response should serialize");
+        let value = serde_json::to_value(response)?;
 
-        assert_eq!(value["total_subscriptions"], 12);
-        assert!(value.get("wolfx").is_some());
-        assert!(value.get("fanstudio").is_some());
-        assert!(value.get("huania").is_some());
-        assert!(value.get("durable").is_some());
-        assert!(value.get("ready_queues").is_some());
-        assert!(value.get("runtime").is_none());
+        anyhow::ensure!(value["total_subscriptions"] == 12);
+        anyhow::ensure!(value.get("wolfx").is_some());
+        anyhow::ensure!(value.get("huania").is_some());
+        anyhow::ensure!(value.get("fanstudio").is_none());
+        anyhow::ensure!(value.get("durable").is_some());
+        anyhow::ensure!(value.get("ready_queues").is_some());
+        anyhow::ensure!(value.get("runtime").is_none());
+        Ok(())
     }
 }

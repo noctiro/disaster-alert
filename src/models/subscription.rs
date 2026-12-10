@@ -15,6 +15,19 @@ pub struct Subscription {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetiredSourceSummary {
+    pub removed_ids: usize,
+    pub removed_rules: usize,
+}
+
+impl RetiredSourceSummary {
+    #[must_use]
+    pub const fn changed(self) -> bool {
+        self.removed_ids > 0 || self.removed_rules > 0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NotificationDestination {
@@ -118,6 +131,16 @@ impl AlertRule {
     }
 
     pub fn sources(&self) -> &SourceSelection {
+        match self {
+            Self::EarthquakeWarning { sources, .. }
+            | Self::EarthquakeReport { sources, .. }
+            | Self::WeatherWarning { sources, .. }
+            | Self::Tsunami { sources, .. }
+            | Self::Typhoon { sources, .. } => sources,
+        }
+    }
+
+    pub fn sources_mut(&mut self) -> &mut SourceSelection {
         match self {
             Self::EarthquakeWarning { sources, .. }
             | Self::EarthquakeReport { sources, .. }
@@ -263,6 +286,34 @@ impl Subscription {
         self.updated_at = current_timestamp_millis();
     }
 
+    /// Drops source ids that the running build no longer publishes.
+    ///
+    /// Removing a provider leaves persisted subscriptions pointing at ids that
+    /// no longer resolve; compilation validates ids, so those rules would abort
+    /// startup. Rules left without any source are removed, and a subscription
+    /// left without any rule is meant to be retired by the caller.
+    pub fn drop_retired_sources(&mut self) -> RetiredSourceSummary {
+        let mut summary = RetiredSourceSummary::default();
+        self.alerts.retain_mut(|rule| {
+            let category = rule.category();
+            let SourceSelection::Include { ids } = rule.sources_mut() else {
+                return true;
+            };
+            let before = ids.len();
+            ids.retain(|id| {
+                crate::source_registry::find(id)
+                    .is_some_and(|source| !source.hidden && source.category == category)
+            });
+            summary.removed_ids = summary.removed_ids.saturating_add(before - ids.len());
+            if ids.is_empty() && before > 0 {
+                summary.removed_rules = summary.removed_rules.saturating_add(1);
+                return false;
+            }
+            true
+        });
+        summary
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match &self.destination {
             NotificationDestination::Bark {
@@ -384,6 +435,9 @@ fn validate_sources(category: DisasterCategory, sources: &SourceSelection) -> Re
         let Some(source) = crate::source_registry::find(id) else {
             return Err(format!("未知灾害来源 {id}"));
         };
+        if source.hidden {
+            return Err(format!("灾害来源 {id} 不可选择"));
+        }
         if source.category != category {
             return Err(format!("灾害来源 {id} 不属于 {}", category.label()));
         }
@@ -530,7 +584,7 @@ mod tests {
     fn rejects_source_from_another_category() {
         let subscription = subscription(vec![AlertRule::Tsunami {
             sources: SourceSelection::Include {
-                ids: vec!["fanstudio.weatheralarm".to_string()],
+                ids: vec!["wolfx.sc_eew".to_string()],
             },
             min_severity: 2,
         }]);
@@ -564,7 +618,7 @@ mod tests {
             "alerts": [
                 {
                     "category": "earthquake_warning",
-                    "sources": { "mode": "all" },
+                    "sources": { "mode": "include", "ids": ["wolfx.sc_eew", "huania.earlywarning"] },
                     "estimated_intensity_bands": [{
                         "min": 3,
                         "max": 7,
@@ -573,7 +627,7 @@ mod tests {
                 },
                 {
                     "category": "earthquake_report",
-                    "sources": { "mode": "include", "ids": ["fanstudio.cenc"] },
+                    "sources": { "mode": "all" },
                     "min_magnitude": 4.5
                 },
                 {

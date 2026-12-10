@@ -291,6 +291,41 @@ impl SubscriptionManager {
         Ok(self.confirmations()?.len())
     }
 
+    /// Drops retired source ids from any pending confirmations left by an
+    /// earlier release so subsequent activation never crashes on `validate()`.
+    pub(crate) fn sanitize_pending_confirmations(&self) -> Result<usize> {
+        let mut updated = 0usize;
+        for expected in self.storage.confirmation_records()? {
+            let mut operation: ConfirmationOperation =
+                decode_record(&expected).context("invalid confirmation record")?;
+            let summary = operation.subscription.drop_retired_sources();
+            let valid = !operation.subscription.alerts.is_empty()
+                && operation.subscription.validate().is_ok();
+            if !summary.changed() && valid {
+                continue;
+            }
+            if !valid {
+                let destination = operation.subscription.destination_id();
+                if self.storage.replace_confirmation(
+                    operation.id,
+                    &expected,
+                    None,
+                    Some(&destination),
+                )? {
+                    updated = updated.saturating_add(1);
+                }
+            } else if self.storage.replace_confirmation(
+                operation.id,
+                &expected,
+                Some(encode_record(&operation)?),
+                None,
+            )? {
+                updated = updated.saturating_add(1);
+            }
+        }
+        Ok(updated)
+    }
+
     fn confirmations(&self) -> Result<Vec<ConfirmationOperation>> {
         self.storage
             .confirmation_records()?
@@ -462,6 +497,90 @@ mod tests {
                 .is_empty()
         );
         anyhow::ensure!(manager.pending_confirmation_count()? == 0);
+        Ok(())
+    }
+
+    #[test]
+    fn sanitize_pending_confirmations_cleans_or_drops_retired_sources() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let storage = FjallStorage::open(directory.path())?;
+        let manager = SubscriptionManager::new(storage.clone());
+
+        let mut retired_only_sub = subscription();
+        retired_only_sub.alerts = vec![crate::models::AlertRule::EarthquakeWarning {
+            sources: crate::models::SourceSelection::Include {
+                ids: vec!["fanstudio.jma".to_string()],
+            },
+            estimated_intensity_bands: vec![crate::models::IntensityBand {
+                min: 0,
+                max: 7,
+                interruption_level: crate::models::InterruptionLevel::Active,
+            }],
+        }];
+        let retired_op = ConfirmationOperation {
+            id: storage.next_id("confirmation")?,
+            subscription: retired_only_sub,
+            state: ConfirmationState::Ready,
+            due_at_ms: 0,
+            lease_until_ms: None,
+            lease_token: None,
+            lease_generation: 1,
+            attempts: 0,
+            created_at_ms: 100,
+            last_error: None,
+        };
+        storage.begin_confirmation(
+            retired_op.id,
+            &retired_op.subscription.destination_id(),
+            encode_record(&retired_op)?,
+        )?;
+
+        let mut mixed_sub = subscription();
+        let NotificationDestination::Bark { device_key, .. } = &mut mixed_sub.destination;
+        *device_key = "device2".to_string();
+        mixed_sub.alerts = vec![crate::models::AlertRule::EarthquakeWarning {
+            sources: crate::models::SourceSelection::Include {
+                ids: vec!["fanstudio.jma".to_string(), "wolfx.cenc_eew".to_string()],
+            },
+            estimated_intensity_bands: vec![crate::models::IntensityBand {
+                min: 0,
+                max: 7,
+                interruption_level: crate::models::InterruptionLevel::Active,
+            }],
+        }];
+        let mixed_id = storage.next_id("confirmation")?;
+        let token = confirmation_token(mixed_id, 1);
+        let mixed_op = ConfirmationOperation {
+            id: mixed_id,
+            subscription: mixed_sub,
+            state: ConfirmationState::Leased,
+            due_at_ms: 0,
+            lease_until_ms: Some(10_000),
+            lease_token: Some(token),
+            lease_generation: 1,
+            attempts: 0,
+            created_at_ms: 100,
+            last_error: None,
+        };
+        storage.begin_confirmation(
+            mixed_op.id,
+            &mixed_op.subscription.destination_id(),
+            encode_record(&mixed_op)?,
+        )?;
+
+        anyhow::ensure!(manager.sanitize_pending_confirmations()? == 2);
+        anyhow::ensure!(manager.pending_confirmation_count()? == 1);
+        anyhow::ensure!(manager.activate_confirmation(mixed_id, token)?);
+        let active = manager
+            .get_subscription(&mixed_op.subscription.destination_id())?
+            .context("missing activated sanitized subscription")?;
+        let crate::models::AlertRule::EarthquakeWarning { sources, .. } = &active.alerts[0] else {
+            anyhow::bail!("unexpected rule");
+        };
+        let crate::models::SourceSelection::Include { ids } = sources else {
+            anyhow::bail!("expected include list");
+        };
+        anyhow::ensure!(ids == &["wolfx.cenc_eew".to_string()]);
         Ok(())
     }
 }

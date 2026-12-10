@@ -7,7 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Clone, Default)]
 pub(crate) struct RuntimeStatus {
     wolfx: Arc<ChannelMetrics>,
-    fanstudio: Arc<ChannelMetrics>,
+    /// Retained only so replayed records that still carry the retired channel
+    /// keep a metrics slot; no provider feeds it any more and it is not exposed
+    /// in [`RuntimeStatusSnapshot`].
+    retired: Arc<ChannelMetrics>,
     huania: Arc<ChannelMetrics>,
     inbox_ready: Arc<ReadyQueueMetrics>,
     match_ready: Arc<ReadyQueueMetrics>,
@@ -28,7 +31,6 @@ pub(crate) struct ChannelMetrics {
 #[derive(Serialize)]
 pub(crate) struct RuntimeStatusSnapshot {
     pub(crate) wolfx: ChannelSnapshot,
-    pub(crate) fanstudio: ChannelSnapshot,
     pub(crate) huania: ChannelSnapshot,
     pub(crate) durable: DurableBacklogSnapshot,
     pub(crate) ready_queues: ReadyQueuesSnapshot,
@@ -79,17 +81,13 @@ impl RuntimeStatus {
     pub(crate) fn channel(&self, channel: ProviderChannel) -> &ChannelMetrics {
         match channel {
             ProviderChannel::Wolfx => &self.wolfx,
-            ProviderChannel::FanStudio => &self.fanstudio,
+            ProviderChannel::FanStudio => &self.retired,
             ProviderChannel::Huania => &self.huania,
         }
     }
 
     pub(crate) fn wolfx(&self) -> &ChannelMetrics {
         &self.wolfx
-    }
-
-    pub(crate) fn fanstudio(&self) -> &ChannelMetrics {
-        &self.fanstudio
     }
 
     pub(crate) fn huania(&self) -> &ChannelMetrics {
@@ -99,7 +97,6 @@ impl RuntimeStatus {
     pub(crate) fn snapshot(&self, durable: DurableBacklogSnapshot) -> RuntimeStatusSnapshot {
         RuntimeStatusSnapshot {
             wolfx: self.wolfx.snapshot(),
-            fanstudio: self.fanstudio.snapshot(),
             huania: self.huania.snapshot(),
             durable,
             ready_queues: ReadyQueuesSnapshot {

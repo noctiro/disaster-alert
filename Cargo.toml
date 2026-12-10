@@ -8,6 +8,7 @@ publish = false
 [features]
 default = []
 benchmarks = []
+drill = []
 migration = ["dep:sled"]
 
 [lib]
@@ -17,6 +18,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "disaster-alert"
 path = "src/main.rs"
+
+[[bin]]
+name = "test-alert"
+path = "src/bin/test_alert.rs"
+required-features = ["drill"]
 
 [[bin]]
 name = "disaster-alert-migrate"

@@ -68,6 +68,28 @@ pub struct IncidentStreamWatermark {
     pub final_report: bool,
     pub cancel: bool,
     pub current_report_updates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_matched_magnitude: Option<f64>,
+}
+
+/// A later report of the same event that revises the magnitude enough to be
+/// worth telling subscribers about.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MagnitudeCorrection {
+    pub previous: f64,
+    pub current: f64,
+}
+
+impl MagnitudeCorrection {
+    pub fn new(previous: f64, current: f64) -> Option<Self> {
+        (previous.is_finite() && current.is_finite()).then_some(Self { previous, current })
+    }
+
+    #[must_use]
+    pub fn delta(self) -> f64 {
+        (self.current - self.previous).abs()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +241,19 @@ impl IncidentRecord {
         self.source_event_keys.extend(additions);
         Ok(changed)
     }
+
+    pub fn record_matched_magnitude(&mut self, event: &DisasterEvent) {
+        if event.magnitude.is_none() {
+            return;
+        }
+        if let Some(watermark) = self
+            .stream_watermarks
+            .iter_mut()
+            .find(|watermark| watermark.matches(event))
+        {
+            watermark.last_matched_magnitude = event.magnitude;
+        }
+    }
 }
 
 impl IncidentStreamWatermark {
@@ -232,6 +267,7 @@ impl IncidentStreamWatermark {
             final_report: event.final_report,
             cancel: event.cancel,
             current_report_updates: Vec::new(),
+            last_matched_magnitude: None,
         };
         watermark.remember_update(event, false);
         watermark

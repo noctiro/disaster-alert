@@ -293,6 +293,7 @@ fn benchmark_delivery_batch(
         category: DisasterCategory::EarthquakeReport,
         shard: u16::try_from(destination.destination_id.0 % 64).unwrap_or(0),
         created_at_ms: job.created_at_ms,
+        correction: None,
         rows: vec![DeliveryRow {
             destination_id: destination.destination_id,
             subscription_id: destination.subscription_id,
@@ -309,8 +310,8 @@ fn benchmark_delivery_batch(
 fn benchmark_event() -> DisasterEvent {
     DisasterEvent {
         category: DisasterCategory::EarthquakeReport,
-        channel: ProviderChannel::FanStudio,
-        source: "fanstudio.cenc".to_string(),
+        channel: ProviderChannel::Wolfx,
+        source: "internal.report".to_string(),
         event_id: "benchmark-event".to_string(),
         revision: "1".to_string(),
         report_num: 1,
@@ -341,6 +342,7 @@ impl DeliveryEncodingBenchmark {
                 category: DisasterCategory::EarthquakeReport,
                 shard: 0,
                 created_at_ms: 1,
+                correction: None,
                 rows: (0..rows)
                     .map(|index| DeliveryRow {
                         destination_id: DestinationNumericId(index + 1),

@@ -1,4 +1,5 @@
 use crate::delivery::message::{AlertTiming, format_disaster_alert};
+use crate::models::MagnitudeCorrection;
 use crate::models::{DisasterEvent, MonitoringTarget, Subscription, mask_device_key};
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -79,7 +80,7 @@ impl<'a> AlertRecipient<'a> {
         }
     }
 
-    pub(crate) fn to_countdown_recipient(&self) -> CountdownRecipient {
+    pub(crate) fn to_countdown_recipient(self) -> CountdownRecipient {
         CountdownRecipient {
             bark_url: self.bark_url.to_string(),
             device_key: self.device_key.to_string(),
@@ -166,21 +167,15 @@ impl BarkNotifier {
         event: &DisasterEvent,
         timing: Option<&AlertTiming>,
         detail_url: &str,
+        correction: Option<MagnitudeCorrection>,
     ) -> std::result::Result<(), BarkDeliveryError> {
-        self.send_disaster_alert_inner(recipient, level, event, timing, detail_url, true)
-            .await
-    }
-
-    async fn send_disaster_alert_inner(
-        &self,
-        recipient: &AlertRecipient<'_>,
-        level: &str,
-        event: &DisasterEvent,
-        timing: Option<&AlertTiming>,
-        detail_url: &str,
-        use_alert_sound: bool,
-    ) -> std::result::Result<(), BarkDeliveryError> {
-        let content = format_disaster_alert(event, recipient.target, timing, current_epoch_ms());
+        let content = format_disaster_alert(
+            event,
+            recipient.target,
+            timing,
+            current_epoch_ms(),
+            correction,
+        );
         let title = truncate_chars(&content.title, MAX_TITLE_CHARS);
         let subtitle = truncate_chars(&content.subtitle, MAX_SUBTITLE_CHARS);
         let body = truncate_chars(&content.body, MAX_BODY_CHARS);
@@ -192,7 +187,7 @@ impl BarkNotifier {
             subtitle: &subtitle,
             body: &body,
             detail_url: Some(detail_url),
-            use_alert_sound,
+            use_alert_sound: true,
         })
         .await
     }
@@ -204,8 +199,13 @@ impl BarkNotifier {
         timing: &AlertTiming,
         detail_url: &str,
     ) -> std::result::Result<(), BarkDeliveryError> {
-        let content =
-            format_disaster_alert(event, &recipient.target, Some(timing), current_epoch_ms());
+        let content = format_disaster_alert(
+            event,
+            &recipient.target,
+            Some(timing),
+            current_epoch_ms(),
+            None,
+        );
         let title = truncate_chars(&content.title, MAX_TITLE_CHARS);
         let subtitle = truncate_chars(&content.subtitle, MAX_SUBTITLE_CHARS);
         let body = truncate_chars(&content.body, MAX_BODY_CHARS);
@@ -870,6 +870,7 @@ mod tests {
                 &event,
                 Some(&timing),
                 "https://alerts.example.test/detail",
+                None,
             )
             .await?;
         notifier

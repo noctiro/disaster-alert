@@ -1,11 +1,11 @@
 use crate::config::{Config, load_dotenv};
 use crate::delivery::{BarkNotifier, BarkPushConfig, NotificationLinkService};
 use crate::lifecycle;
-use crate::providers::{FanStudioSource, HuaniaSource, WolfxSource};
+use crate::providers::{HuaniaSource, WolfxSource};
 use crate::routes::{
     AppState, ReverseGeocoder, bark_urls_handler, health_handler, incident_detail_handler,
-    index_handler, reverse_geocode_handler, status_handler, subscribe_handler,
-    subscription_options_handler, unsubscribe_handler,
+    incident_magnitude_handler, index_handler, reverse_geocode_handler, status_handler,
+    subscribe_handler, subscription_options_handler, unsubscribe_handler,
 };
 use crate::runtime::{EventRuntime, RuntimeStatus};
 use crate::storage::{RetentionPolicy, Storage};
@@ -95,6 +95,20 @@ async fn run() -> Result<()> {
         );
     }
 
+    let recompile_storage = storage.clone();
+    let recompiled_subscriptions =
+        tokio::task::spawn_blocking(move || recompile_storage.sync_source_registry())
+            .await
+            .context("subscription recompile task failed")?
+            .context("failed to recompile subscriptions for the source registry")?;
+    if recompiled_subscriptions > 0 {
+        tracing::info!(
+            event = "subscriptions.recompiled",
+            count = recompiled_subscriptions,
+            "subscriptions.recompiled"
+        );
+    }
+
     let push_config = BarkPushConfig::new(
         config.bark_sound.clone(),
         config.bark_volume,
@@ -118,6 +132,20 @@ async fn run() -> Result<()> {
             .await
             .context("notification context pruning task failed")??;
     let subscriptions = storage.subscription_manager();
+    let sanitize_subscriptions = subscriptions.clone();
+    let sanitized_confirmations = tokio::task::spawn_blocking(move || {
+        sanitize_subscriptions.sanitize_pending_confirmations()
+    })
+    .await
+    .context("subscription confirmation sanitize task failed")?
+    .context("failed to sanitize pending confirmations for the source registry")?;
+    if sanitized_confirmations > 0 {
+        tracing::info!(
+            event = "subscriptions.confirmations_sanitized",
+            count = sanitized_confirmations,
+            "subscriptions.confirmations_sanitized"
+        );
+    }
     let subscription_confirmations =
         SubscriptionConfirmationService::new(subscriptions.clone(), bark_notifier.clone(), 16);
     let state = AppState::new(
@@ -129,7 +157,8 @@ async fn run() -> Result<()> {
         subscription_confirmations.clone(),
         config.max_concurrent_notifications,
     )
-    .with_instance_terms_accepted(config.instance_terms_accepted);
+    .with_instance_terms_accepted(config.instance_terms_accepted)
+    .with_tianditu_key(config.tianditu_key.clone());
     if pruned_contexts > 0 {
         tracing::info!(
             event = "database.notification_contexts_pruned",
@@ -146,6 +175,10 @@ async fn run() -> Result<()> {
         .route(
             "/incidents/{incident_id}/notifications/{token}",
             get(incident_detail_handler),
+        )
+        .route(
+            "/incidents/{incident_id}/notifications/{token}/magnitude",
+            get(incident_magnitude_handler),
         )
         .route("/health", get(health_handler))
         .route(
@@ -188,7 +221,6 @@ async fn run() -> Result<()> {
         .await
         .context("failed to bind HTTP listener")?;
     let wolfx = WolfxSource::new(&config, event_runtime.clone(), runtime_status.clone());
-    let fanstudio = FanStudioSource::new(&config, event_runtime.clone(), runtime_status.clone());
     let huania = HuaniaSource::new(&config, event_runtime.clone(), runtime_status.clone())?;
     lifecycle::run_until_shutdown(
         listener,
@@ -198,7 +230,6 @@ async fn run() -> Result<()> {
             event_runtime,
             subscription_confirmations,
             wolfx,
-            fanstudio,
             huania,
         ),
         Duration::from_secs(config.shutdown_timeout_seconds),

@@ -63,6 +63,10 @@ impl Storage {
         self.inner.backlog_counts()
     }
 
+    pub(crate) fn sync_source_registry(&self) -> Result<usize> {
+        self.inner.sync_source_registry()
+    }
+
     pub(crate) fn prune_retained_data(&self, policy: RetentionPolicy) -> Result<PruneStats> {
         let now = try_now_millis()?;
         let stats = self.inner.prune(
